@@ -70,6 +70,7 @@ android {
 	}
 	packaging {
 		jniLibs {
+			useLegacyPackaging = true
 			excludes += "**/*testing*.so"
 		}
 		resources {
