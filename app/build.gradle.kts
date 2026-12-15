@@ -43,8 +43,8 @@ android {
     }
   }
 
-  buildTypes {
-    release {
+	buildTypes {
+		release {
       isCrunchPngs = false
       isMinifyEnabled = true
       isShrinkResources = true
@@ -57,9 +57,28 @@ android {
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
-    }
-  }
-  compileOptions {
+		}
+	}
+	splits {
+		abi {
+			isEnable = true
+			reset()
+			include("arm64-v8a")
+			isUniversalApk = false
+		}
+	}
+	packaging {
+		jniLibs {
+			excludes += "**/*testing*.so"
+		}
+		resources {
+			excludes += "libsignal_jni_*.dylib"
+			excludes += "libsignal_jni_testing_*.dylib"
+			excludes += "signal_jni_*.dll"
+			excludes += "signal_jni_testing_*.dll"
+		}
+	}
+	compileOptions {
     sourceCompatibility = JavaVersion.VERSION_17
     targetCompatibility = JavaVersion.VERSION_17
     isCoreLibraryDesugaringEnabled = true
