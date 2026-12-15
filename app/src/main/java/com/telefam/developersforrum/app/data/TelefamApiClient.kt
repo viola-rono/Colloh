@@ -82,7 +82,8 @@ class TelefamApiClient(
             .retryOnConnectionFailure(true)
 
         val host = baseUrl.toHttpUrlOrNull()?.host
-        if (!host.isNullOrBlank() && host != "localhost" && host != "127.0.0.1" && host != "10.0.2.2") {
+        if (!host.isNullOrBlank() && host != "localhost" && host != "127.0.0.1" && host != "10.0.2.2" &&
+            BuildConfig.TELEFAM_PIN_PRIMARY.startsWith("sha256/") && BuildConfig.TELEFAM_PIN_BACKUP.startsWith("sha256/")) {
             val pinner = CertificatePinner.Builder()
                 .add(host, BuildConfig.TELEFAM_PIN_PRIMARY)
                 .add(host, BuildConfig.TELEFAM_PIN_BACKUP)
@@ -99,7 +100,8 @@ class TelefamApiClient(
             .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
         val host = baseUrl.toHttpUrlOrNull()?.host
-        if (!host.isNullOrBlank() && host != "localhost" && host != "127.0.0.1" && host != "10.0.2.2") {
+        if (!host.isNullOrBlank() && host != "localhost" && host != "127.0.0.1" && host != "10.0.2.2" &&
+            BuildConfig.TELEFAM_PIN_PRIMARY.startsWith("sha256/") && BuildConfig.TELEFAM_PIN_BACKUP.startsWith("sha256/")) {
             val pinner = CertificatePinner.Builder()
                 .add(host, BuildConfig.TELEFAM_PIN_PRIMARY)
                 .add(host, BuildConfig.TELEFAM_PIN_BACKUP)
@@ -117,7 +119,8 @@ class TelefamApiClient(
             .pingInterval(25, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
         val host = baseUrl.toHttpUrlOrNull()?.host
-        if (!host.isNullOrBlank() && host != "localhost" && host != "127.0.0.1" && host != "10.0.2.2") {
+        if (!host.isNullOrBlank() && host != "localhost" && host != "127.0.0.1" && host != "10.0.2.2" &&
+            BuildConfig.TELEFAM_PIN_PRIMARY.startsWith("sha256/") && BuildConfig.TELEFAM_PIN_BACKUP.startsWith("sha256/")) {
             val pinner = CertificatePinner.Builder()
                 .add(host, BuildConfig.TELEFAM_PIN_PRIMARY)
                 .add(host, BuildConfig.TELEFAM_PIN_BACKUP)

@@ -21,8 +21,9 @@ android {
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     buildConfigField("String", "TELEFAM_API_BASE_URL", "\"https://backend-production-ebd23b7d.up.railway.app\"")
-    buildConfigField("String", "TELEFAM_PIN_PRIMARY", "\"sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"")
-    buildConfigField("String", "TELEFAM_PIN_BACKUP", "\"sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"")
+    // Pinning stays disabled until real production SPKI pins are provisioned.
+    buildConfigField("String", "TELEFAM_PIN_PRIMARY", "\"\"")
+    buildConfigField("String", "TELEFAM_PIN_BACKUP", "\"\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
