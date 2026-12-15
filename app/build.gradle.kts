@@ -16,8 +16,8 @@ android {
     applicationId = "com.telefam.developersforrum.app"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 2
+    versionName = "1.0.1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     buildConfigField("String", "TELEFAM_API_BASE_URL", "\"https://backend-production-ebd23b7d.up.railway.app\"")
@@ -65,6 +65,7 @@ android {
 			isEnable = true
 			reset()
 			include("arm64-v8a")
+			include("armeabi-v7a")
 			isUniversalApk = false
 		}
 	}
