@@ -446,9 +446,9 @@ class TelefamChatRepository(
             return@withContext TelefamOutcome.MaskedError
         }
 
-        val safeReplyId = replyToMessageId?.takeIf { it.isNotBlank() }
-        val safeForward = NativeCoreEngine.sanitizeForwardLabel(forwardedFromName)
-        val clientMsgId = UUID.randomUUID().toString()
+		val safeReplyId = replyToMessageId?.takeIf { it.isNotBlank() }
+		val safeForward = forwardedFromName?.let(NativeCoreEngine::sanitizeForwardLabel)
+		val clientMsgId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
         val encPlain = vault.encryptPayloadString(sanitized)
         val ttlMs = (conv?.disappearingTtlSec ?: 0L).let { if (it > 0L) now + it * 1000L else null }
@@ -514,10 +514,10 @@ class TelefamChatRepository(
             return@withContext TelefamOutcome.MaskedError
         }
 
-        val safeReplyId = replyToMessageId?.takeIf { it.isNotBlank() }
-        val safeForward = NativeCoreEngine.sanitizeForwardLabel(forwardedFromName)
+		val safeReplyId = replyToMessageId?.takeIf { it.isNotBlank() }
+		val safeForward = forwardedFromName?.let(NativeCoreEngine::sanitizeForwardLabel)
 
-        // Move into persistent scoped voice directory so background worker can retry offline
+		// Move into persistent scoped voice directory so background worker can retry offline
         val voiceDir = File(appContext.filesDir, "telefam_voice/$scopeHash").apply { mkdirs() }
         val clientMsgId = UUID.randomUUID().toString()
         val storedFile = File(voiceDir, "$clientMsgId.m4a")

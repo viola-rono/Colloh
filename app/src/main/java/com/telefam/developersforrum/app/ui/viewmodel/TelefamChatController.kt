@@ -5,9 +5,9 @@ import android.media.MediaPlayer
 import com.telefam.developersforrum.app.core.NativeCoreEngine
 import com.telefam.developersforrum.app.data.ChatConversationItem
 import com.telefam.developersforrum.app.data.ChatMessageItem
-import com.telefam.developersforrum.app.data.MessageTranslationResult
 import com.telefam.developersforrum.app.data.MessageTranslator
 import com.telefam.developersforrum.app.data.MlKitOnDeviceTranslator
+import com.telefam.developersforrum.app.data.OnDeviceTranslationResult
 import com.telefam.developersforrum.app.data.PinnedMessageItem
 import com.telefam.developersforrum.app.data.StickerCatalogUiItem
 import com.telefam.developersforrum.app.data.TelefamApiClient
@@ -992,29 +992,33 @@ class TelefamChatController(
                     )
             )
         }
-        scope.launch {
-            val outcome = translator.translateToDeviceLocale(msg.plaintext)
-            _state.update { st ->
-                val uiState = when (outcome) {
-                    is MessageTranslationResult.Translated -> MessageTranslationUiState(
+			scope.launch {
+				val outcome = translator.translateToDeviceLocale(msg.plaintext)
+				_state.update { st ->
+					val uiState = when (outcome) {
+						is OnDeviceTranslationResult.Translated -> MessageTranslationUiState(
                         isLoading = false,
                         translatedText = outcome.translatedText,
                         sourceLangTag = outcome.sourceLanguageTag,
                         targetLangTag = outcome.targetLanguageTag,
                         showOriginal = false
                     )
-                    is MessageTranslationResult.AlreadyTargetLanguage -> MessageTranslationUiState(
+						is OnDeviceTranslationResult.AlreadyTargetLanguage -> MessageTranslationUiState(
                         isLoading = false,
                         statusNotice = "SAME_LANGUAGE"
                     )
-                    MessageTranslationResult.ModelUnavailableOffline -> MessageTranslationUiState(
+						OnDeviceTranslationResult.ModelUnavailableOffline -> MessageTranslationUiState(
                         isLoading = false,
                         statusNotice = "OFFLINE_MODEL"
                     )
-                    MessageTranslationResult.UnsupportedLanguage -> MessageTranslationUiState(
-                        isLoading = false,
-                        statusNotice = "UNSUPPORTED"
-                    )
+						is OnDeviceTranslationResult.UnsupportedLanguage -> MessageTranslationUiState(
+							isLoading = false,
+							statusNotice = "UNSUPPORTED"
+						)
+						OnDeviceTranslationResult.Failed -> MessageTranslationUiState(
+							isLoading = false,
+							statusNotice = "FAILED"
+						)
                 }
                 st.copy(translationsByMessageId = st.translationsByMessageId + (msg.id to uiState))
             }
