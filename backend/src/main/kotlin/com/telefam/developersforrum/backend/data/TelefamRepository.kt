@@ -400,7 +400,12 @@ class PostgresRlsRepository(
             addDataSourceProperty("sslmode", if (config.productionMode) "require" else "prefer")
         }
         dataSource = HikariDataSource(hikari)
-        Flyway.configure().dataSource(dataSource).load().migrate()
+        Flyway.configure()
+            .dataSource(dataSource)
+            .baselineOnMigrate(true)
+            .baselineVersion("6")
+            .load()
+            .migrate()
     }
 
     private fun <T> withServiceRole(block: (Connection) -> T): T {
