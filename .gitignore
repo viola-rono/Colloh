@@ -16,6 +16,7 @@
 local.properties
 *.jks
 *.keystore
+TELEFAM_RELEASE_SIGNING.txt
 !debug.keystore
 !debug.keystore.base64
 .env

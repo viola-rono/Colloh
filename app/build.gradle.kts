@@ -20,7 +20,7 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    buildConfigField("String", "TELEFAM_API_BASE_URL", "\"https://api.telefam.dev\"")
+    buildConfigField("String", "TELEFAM_API_BASE_URL", "\"https://backend-production-ebd23b7d.up.railway.app\"")
     buildConfigField("String", "TELEFAM_PIN_PRIMARY", "\"sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"")
     buildConfigField("String", "TELEFAM_PIN_BACKUP", "\"sha256/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"")
   }

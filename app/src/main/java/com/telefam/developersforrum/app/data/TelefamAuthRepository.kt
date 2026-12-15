@@ -613,9 +613,13 @@ class TelefamAuthRepository(private val context: Context) {
         val deviceCountryIso = NativeCoreEngine.suggestInitialCountry(appContext).isoCode
 
         return try {
-            Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(googleIdToken, null)).await()
-            val firebaseUser = Firebase.auth.currentUser
-            val firebaseToken = firebaseUser?.getIdToken(false)?.await()?.token ?: googleIdToken
+            // Firebase ID-token exchange is preferred when Firebase is configured. If the
+            // Android package has only the Google OAuth client configured, send the original
+            // Google ID token so the backend can verify it against TELEFAM_GOOGLE_WEB_CLIENT_ID.
+            val firebaseToken = runCatching {
+                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(googleIdToken, null)).await()
+                Firebase.auth.currentUser?.getIdToken(false)?.await()?.token
+            }.getOrNull() ?: googleIdToken
 
             when (val reply = apiClient.signInWithGoogleToken(firebaseToken, deviceCountryIso, integrity)) {
                 is TelefamOutcome.Success -> {
