@@ -403,7 +403,7 @@ class PostgresRlsRepository(
         Flyway.configure()
             .dataSource(dataSource)
             .baselineOnMigrate(true)
-            .baselineVersion("6")
+            .baselineVersion("0")
             .load()
             .migrate()
     }
