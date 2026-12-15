@@ -106,7 +106,12 @@ fun Application.telefamBackendModule(
     install(CallLogging)
 
     install(StatusPages) {
-        exception<Throwable> { call, _ ->
+        exception<Throwable> { call, cause ->
+            call.application.environment.log.error(
+                "Unhandled ${call.request.httpMethod.value} ${call.request.path()} " +
+                    "${cause::class.simpleName}: ${cause.message ?: "no message"}",
+                cause
+            )
             call.respond(HttpStatusCode.InternalServerError, ApiErrorResponse())
         }
         status(
