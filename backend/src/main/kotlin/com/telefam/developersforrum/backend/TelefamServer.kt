@@ -266,31 +266,48 @@ fun Application.telefamBackendModule(
             }
 
             post("/google") {
-                val rawBody = call.receiveText()
-                val req = runCatching { Json.decodeFromString<SocialAuthRequest>(rawBody) }.getOrNull()
-                    ?: return@post call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+                var stage = "receive"
+                try {
+                    val rawBody = call.receiveText()
+                    stage = "parse"
+                    val req = runCatching { Json.decodeFromString<SocialAuthRequest>(rawBody) }.getOrNull()
+                        ?: return@post call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
 
-                if (!enforceRateLimit(call, "AUTH_GOOGLE", "${clientIpHash(call)}:${req.deviceId}", 12, 900)) return@post
+                    stage = "rate_limit"
+                    if (!enforceRateLimit(call, "AUTH_GOOGLE", "${clientIpHash(call)}:${req.deviceId}", 12, 900)) return@post
 
-                if (!verifyRequestPop(call.request, rawBody.toByteArray(), req.devicePublicKeyB64, primitives)) {
-                    return@post call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse())
+                    stage = "proof"
+                    if (!verifyRequestPop(call.request, rawBody.toByteArray(), req.devicePublicKeyB64, primitives)) {
+                        return@post call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse())
+                    }
+
+                    stage = "google_token"
+                    val verified = verifier.verifyGoogleIdToken(req.idToken)
+                        ?: return@post call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse())
+
+                    stage = "risk"
+                    val risk = verifier.evaluateDeviceRisk(req.platform, req.attestationToken, req.clientRiskSignals)
+                    stage = "user_upsert"
+                    val user = repository.upsertSocialUser(
+                        "google",
+                        verified.subject,
+                        verified.firebaseUid,
+                        verified.displayName,
+                        verified.avatarUrl,
+                        req.suggestedCountryIso
+                    )
+                    stage = "session"
+                    val sessionResp = jwtService.issueNewSession(user, req.deviceId, req.devicePublicKeyB64, req.platform, risk)
+                    stage = "audit"
+                    repository.recordAudit(user.id, null, "AUTH_GOOGLE_VERIFIED", null, primitives.hmacSha256Hex(req.deviceId))
+                    stage = "response"
+                    call.respond(sessionResp)
+                } catch (cause: Throwable) {
+                    call.application.environment.log.error(
+                        "AUTH_GOOGLE_FAILURE stage=$stage type=${cause::class.simpleName ?: "Unknown"}"
+                    )
+                    call.respond(HttpStatusCode.InternalServerError, ApiErrorResponse())
                 }
-
-                val verified = verifier.verifyGoogleIdToken(req.idToken)
-                    ?: return@post call.respond(HttpStatusCode.Unauthorized, ApiErrorResponse())
-
-                val risk = verifier.evaluateDeviceRisk(req.platform, req.attestationToken, req.clientRiskSignals)
-                val user = repository.upsertSocialUser(
-                    "google",
-                    verified.subject,
-                    verified.firebaseUid,
-                    verified.displayName,
-                    verified.avatarUrl,
-                    req.suggestedCountryIso
-                )
-                val sessionResp = jwtService.issueNewSession(user, req.deviceId, req.devicePublicKeyB64, req.platform, risk)
-                repository.recordAudit(user.id, null, "AUTH_GOOGLE_VERIFIED", null, primitives.hmacSha256Hex(req.deviceId))
-                call.respond(sessionResp)
             }
 
             post("/apple") {
