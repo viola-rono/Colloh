@@ -2,6 +2,10 @@ package com.telefam.developersforrum.backend
 
 import com.telefam.developersforrum.backend.data.ChatOpenResult
 import com.telefam.developersforrum.backend.data.ChatRepository
+import com.telefam.developersforrum.backend.data.DeleteMessageResult
+import com.telefam.developersforrum.backend.data.EditMessageResult
+import com.telefam.developersforrum.backend.data.PinMessageResult
+import com.telefam.developersforrum.backend.data.ReactMessageResult
 import com.telefam.developersforrum.backend.data.SendMessageResult
 import com.telefam.developersforrum.backend.data.TelefamRepository
 import com.telefam.developersforrum.backend.data.ViewOnceConsumeResult
@@ -180,6 +184,212 @@ fun Route.telefamChatRoutes(
                 SendMessageResult.Blocked, SendMessageResult.Forbidden -> call.respond(HttpStatusCode.Forbidden, ApiErrorResponse())
                 SendMessageResult.NotFound -> call.respond(HttpStatusCode.NotFound, ApiErrorResponse())
                 SendMessageResult.InvalidInput -> call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            }
+        }
+
+        put("/v1/chats/{chatId}/messages/{messageId}/reaction") {
+            val principal = call.principal<JWTPrincipal>()!!
+            val actorId = UUID.fromString(principal.payload.subject)
+            if (!enforceRateLimit(call, "CHAT_MESSAGE_REACT", actorId.toString(), 180, 60)) return@put
+            val chatId = runCatching { UUID.fromString(call.parameters["chatId"]) }.getOrNull()
+                ?: return@put call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val messageId = runCatching { UUID.fromString(call.parameters["messageId"]) }.getOrNull()
+                ?: return@put call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val req = runCatching { Json.decodeFromString<ReactMessageRequest>(call.receiveText()) }.getOrNull()
+                ?: return@put call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+
+            when (val res = chatRepo.reactToMessageRls(actorId, chatId, messageId, req.emoji)) {
+                is ReactMessageResult.Updated -> {
+                    realtimeHub.publishChatFrames(
+                        listOf(actorId, res.recipientUserId),
+                        ChatWsServerFrame(
+                            type = "MESSAGE_REACTION_UPDATED",
+                            conversationId = chatId.toString(),
+                            actorUserId = actorId.toString(),
+                            messageId = res.messageId.toString(),
+                            reactions = res.reactions
+                        )
+                    )
+                    call.respond(ReactMessageResponse(messageId = res.messageId.toString(), reactions = res.reactions))
+                }
+                ReactMessageResult.Blocked, ReactMessageResult.Forbidden -> call.respond(HttpStatusCode.Forbidden, ApiErrorResponse())
+                ReactMessageResult.NotFound -> call.respond(HttpStatusCode.NotFound, ApiErrorResponse())
+                ReactMessageResult.InvalidInput -> call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            }
+        }
+
+        patch("/v1/chats/{chatId}/messages/{messageId}") {
+            val principal = call.principal<JWTPrincipal>()!!
+            val actorId = UUID.fromString(principal.payload.subject)
+            if (!enforceRateLimit(call, "CHAT_MESSAGE_EDIT", actorId.toString(), 90, 60)) return@patch
+            val chatId = runCatching { UUID.fromString(call.parameters["chatId"]) }.getOrNull()
+                ?: return@patch call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val messageId = runCatching { UUID.fromString(call.parameters["messageId"]) }.getOrNull()
+                ?: return@patch call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val req = runCatching { Json.decodeFromString<EditMessageRequest>(call.receiveText()) }.getOrNull()
+                ?: return@patch call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+
+            when (val res = chatRepo.editMessageRls(actorId, chatId, messageId, req)) {
+                is EditMessageResult.Edited -> {
+                    realtimeHub.publishChatFrames(
+                        listOf(actorId, res.recipientUserId),
+                        ChatWsServerFrame(
+                            type = "MESSAGE_EDITED",
+                            conversationId = chatId.toString(),
+                            actorUserId = actorId.toString(),
+                            message = res.message,
+                            messageId = res.message.id
+                        )
+                    )
+                    call.respond(res.message)
+                }
+                EditMessageResult.Blocked, EditMessageResult.Forbidden -> call.respond(HttpStatusCode.Forbidden, ApiErrorResponse())
+                EditMessageResult.NotFound -> call.respond(HttpStatusCode.NotFound, ApiErrorResponse())
+                EditMessageResult.InvalidInput -> call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            }
+        }
+
+        post("/v1/chats/{chatId}/messages/{messageId}/pin") {
+            val principal = call.principal<JWTPrincipal>()!!
+            val actorId = UUID.fromString(principal.payload.subject)
+            if (!enforceRateLimit(call, "CHAT_MESSAGE_PIN", actorId.toString(), 90, 60)) return@post
+            val chatId = runCatching { UUID.fromString(call.parameters["chatId"]) }.getOrNull()
+                ?: return@post call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val messageId = runCatching { UUID.fromString(call.parameters["messageId"]) }.getOrNull()
+                ?: return@post call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val bodyTxt = call.receiveText()
+            val req = if (bodyTxt.isBlank()) PinMessageRequest(false) else {
+                runCatching { Json.decodeFromString<PinMessageRequest>(bodyTxt) }.getOrNull()
+                    ?: return@post call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            }
+
+            when (val res = chatRepo.pinMessageRls(actorId, chatId, messageId, req.replaceOldest)) {
+                is PinMessageResult.Updated -> {
+                    realtimeHub.publishChatFrames(
+                        listOf(actorId, res.recipientUserId),
+                        ChatWsServerFrame(
+                            type = "MESSAGE_PINNED",
+                            conversationId = chatId.toString(),
+                            actorUserId = actorId.toString(),
+                            messageId = messageId.toString(),
+                            pinnedMessages = res.pinnedMessages
+                        )
+                    )
+                    call.respond(PinMessagesResponse(conversationId = chatId.toString(), pinnedMessages = res.pinnedMessages))
+                }
+                PinMessageResult.MaxPinsReached -> call.respond(
+                    HttpStatusCode.Conflict,
+                    ApiErrorResponse(error = "Maximum 3 pinned messages reached", actionCode = "PIN_LIMIT_REACHED")
+                )
+                PinMessageResult.Blocked, PinMessageResult.Forbidden -> call.respond(HttpStatusCode.Forbidden, ApiErrorResponse())
+                PinMessageResult.NotFound -> call.respond(HttpStatusCode.NotFound, ApiErrorResponse())
+            }
+        }
+
+        delete("/v1/chats/{chatId}/messages/{messageId}/pin") {
+            val principal = call.principal<JWTPrincipal>()!!
+            val actorId = UUID.fromString(principal.payload.subject)
+            if (!enforceRateLimit(call, "CHAT_MESSAGE_UNPIN", actorId.toString(), 90, 60)) return@delete
+            val chatId = runCatching { UUID.fromString(call.parameters["chatId"]) }.getOrNull()
+                ?: return@delete call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val messageId = runCatching { UUID.fromString(call.parameters["messageId"]) }.getOrNull()
+                ?: return@delete call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+
+            when (val res = chatRepo.unpinMessageRls(actorId, chatId, messageId)) {
+                is PinMessageResult.Updated -> {
+                    realtimeHub.publishChatFrames(
+                        listOf(actorId, res.recipientUserId),
+                        ChatWsServerFrame(
+                            type = "MESSAGE_UNPINNED",
+                            conversationId = chatId.toString(),
+                            actorUserId = actorId.toString(),
+                            messageId = messageId.toString(),
+                            pinnedMessages = res.pinnedMessages
+                        )
+                    )
+                    call.respond(PinMessagesResponse(conversationId = chatId.toString(), pinnedMessages = res.pinnedMessages))
+                }
+                PinMessageResult.Blocked, PinMessageResult.Forbidden -> call.respond(HttpStatusCode.Forbidden, ApiErrorResponse())
+                PinMessageResult.NotFound -> call.respond(HttpStatusCode.NotFound, ApiErrorResponse())
+                PinMessageResult.MaxPinsReached -> call.respond(HttpStatusCode.Conflict, ApiErrorResponse())
+            }
+        }
+
+        delete("/v1/chats/{chatId}/messages/{messageId}") {
+            val principal = call.principal<JWTPrincipal>()!!
+            val actorId = UUID.fromString(principal.payload.subject)
+            if (!enforceRateLimit(call, "CHAT_MESSAGE_DELETE", actorId.toString(), 120, 60)) return@delete
+            val chatId = runCatching { UUID.fromString(call.parameters["chatId"]) }.getOrNull()
+                ?: return@delete call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val messageId = runCatching { UUID.fromString(call.parameters["messageId"]) }.getOrNull()
+                ?: return@delete call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
+            val scope = call.request.queryParameters["scope"] ?: "me"
+
+            when (val res = chatRepo.deleteMessageRls(actorId, chatId, messageId, scope)) {
+                is DeleteMessageResult.DeletedForMe -> {
+                    realtimeHub.publishChatFrame(
+                        actorId,
+                        ChatWsServerFrame(
+                            type = "MESSAGE_DELETED_FOR_ME",
+                            conversationId = chatId.toString(),
+                            actorUserId = actorId.toString(),
+                            messageId = res.messageId.toString(),
+                            deletedScope = "me",
+                            unreadCount = res.unreadCount,
+                            totalUnreadCount = res.totalUnreadCount
+                        )
+                    )
+                    call.respond(
+                        DeleteMessageResponse(
+                            scope = "me",
+                            messageId = res.messageId.toString(),
+                            conversationId = chatId.toString(),
+                            unreadCount = res.unreadCount,
+                            totalUnreadCount = res.totalUnreadCount
+                        )
+                    )
+                }
+                is DeleteMessageResult.UnsentForEveryone -> {
+                    res.mediaStorageKey?.let { mediaSanitizer.deleteConfinedFile(it) }
+                    realtimeHub.publishChatFrame(
+                        res.senderId,
+                        ChatWsServerFrame(
+                            type = "MESSAGE_UNSENT",
+                            conversationId = chatId.toString(),
+                            actorUserId = actorId.toString(),
+                            messageId = res.messageId.toString(),
+                            pinnedMessages = res.pinnedMessagesForSender,
+                            deletedScope = "everyone",
+                            unreadCount = res.senderUnreadCount,
+                            totalUnreadCount = res.senderTotalUnread
+                        )
+                    )
+                    realtimeHub.publishChatFrame(
+                        res.recipientId,
+                        ChatWsServerFrame(
+                            type = "MESSAGE_UNSENT",
+                            conversationId = chatId.toString(),
+                            actorUserId = actorId.toString(),
+                            messageId = res.messageId.toString(),
+                            pinnedMessages = res.pinnedMessagesForRecipient,
+                            deletedScope = "everyone",
+                            unreadCount = res.recipientUnreadCount,
+                            totalUnreadCount = res.recipientTotalUnread
+                        )
+                    )
+                    call.respond(
+                        DeleteMessageResponse(
+                            scope = "everyone",
+                            messageId = res.messageId.toString(),
+                            conversationId = chatId.toString(),
+                            unreadCount = res.senderUnreadCount,
+                            totalUnreadCount = res.senderTotalUnread
+                        )
+                    )
+                }
+                DeleteMessageResult.Forbidden -> call.respond(HttpStatusCode.Forbidden, ApiErrorResponse())
+                DeleteMessageResult.NotFound -> call.respond(HttpStatusCode.NotFound, ApiErrorResponse())
+                DeleteMessageResult.InvalidInput -> call.respond(HttpStatusCode.BadRequest, ApiErrorResponse())
             }
         }
 

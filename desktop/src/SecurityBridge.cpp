@@ -1188,6 +1188,45 @@ void SecurityBridge::handleRealtimeEventJson(const QByteArray& jsonBytes) {
     if (!doc.isObject()) return;
     const QJsonObject obj = doc.object();
     const QString type = obj.value(QStringLiteral("type")).toString();
+    const QString convId = obj.value(QStringLiteral("conversationId")).toString();
+
+    if (!convId.isEmpty() && activeConversation_.value(QStringLiteral("conversationId")).toString() == convId) {
+        if (type == QStringLiteral("MESSAGE_REACTION_UPDATED")) {
+            const QString mid = obj.value(QStringLiteral("messageId")).toString();
+            const QJsonArray rArr = obj.value(QStringLiteral("reactions")).toArray();
+            QVariantList rList;
+            for (const auto& rv : rArr) rList.append(rv.toObject().toVariantMap());
+            for (int i = 0; i < chatMessages_.size(); ++i) {
+                QVariantMap m = chatMessages_[i].toMap();
+                if (m.value(QStringLiteral("id")).toString() == mid) {
+                    m[QStringLiteral("reactions")] = rList;
+                    chatMessages_[i] = m;
+                }
+            }
+            saveMessagesCacheToDisk(convId, chatMessages_);
+            emit chatMessagesChanged();
+            return;
+        }
+        if (type == QStringLiteral("MESSAGE_PINNED") || type == QStringLiteral("MESSAGE_UNPINNED")) {
+            applyPinnedSummaries(obj.value(QStringLiteral("pinnedMessages")).toArray(), convId);
+            return;
+        }
+        if (type == QStringLiteral("MESSAGE_EDITED") || type == QStringLiteral("MESSAGE_NEW") || type == QStringLiteral("MESSAGE_SYNC")) {
+            loadMessages(convId, 0);
+            return;
+        }
+        if (type == QStringLiteral("MESSAGE_DELETED_FOR_ME")) {
+            const QString mid = obj.value(QStringLiteral("messageId")).toString();
+            if (!mid.isEmpty()) removeMessageLocally(convId, mid);
+            return;
+        }
+        if (type == QStringLiteral("MESSAGE_UNSENT")) {
+            const QString mid = obj.value(QStringLiteral("messageId")).toString();
+            if (!mid.isEmpty()) triggerVaporizeRemoval(convId, mid);
+            return;
+        }
+    }
+
     const QString targetId = obj.value(QStringLiteral("targetUserId")).toString();
     if (targetId.isEmpty()) return;
 
@@ -1684,9 +1723,12 @@ void SecurityBridge::openConversation(const QVariantMap& conv) {
 void SecurityBridge::closeConversation() {
     activeConversation_.clear();
     chatMessages_.clear();
+    pinnedMessages_.clear();
+    vaporizingMessageIds_.clear();
     safetyNumberBlocks_.clear();
     emit activeConversationChanged();
     emit chatMessagesChanged();
+    emit pinnedMessagesChanged();
     emit securityUiChanged();
 }
 
@@ -1727,11 +1769,22 @@ void SecurityBridge::loadMessages(const QString& conversationId, qint64 beforeSe
             m[QStringLiteral("envelopeType")] = obj.value(QStringLiteral("envelopeType")).toString();
             m[QStringLiteral("plaintext")] = decryptPayloadEnvelope(obj.value(QStringLiteral("ciphertextB64")).toString());
             m[QStringLiteral("mediaUrl")] = resolveMediaUrl(obj.value(QStringLiteral("mediaUrl")).toString());
+            m[QStringLiteral("stickerId")] = obj.value(QStringLiteral("stickerId")).toString();
             m[QStringLiteral("stickerTitle")] = obj.value(QStringLiteral("stickerTitle")).toString();
+            m[QStringLiteral("mediaMime")] = obj.value(QStringLiteral("mediaMime")).toString();
             m[QStringLiteral("viewOnce")] = obj.value(QStringLiteral("viewOnce")).toBool(false);
             m[QStringLiteral("viewOnceConsumed")] = obj.value(QStringLiteral("viewOnceConsumed")).toBool(false);
             m[QStringLiteral("isRead")] = obj.value(QStringLiteral("isRead")).toBool(false);
             m[QStringLiteral("queued")] = false;
+            m[QStringLiteral("replyToMessageId")] = obj.value(QStringLiteral("replyToMessageId")).toString();
+            m[QStringLiteral("forwardedFromName")] = obj.value(QStringLiteral("forwardedFromName")).toString();
+            m[QStringLiteral("editedAtEpochMs")] = static_cast<qint64>(obj.value(QStringLiteral("editedAtEpochMs")).toDouble(0));
+            m[QStringLiteral("isPinned")] = obj.value(QStringLiteral("isPinned")).toBool(false);
+            QVariantList reactions;
+            for (const auto& rv : obj.value(QStringLiteral("reactions")).toArray()) {
+                reactions.append(rv.toObject().toVariantMap());
+            }
+            m[QStringLiteral("reactions")] = reactions;
             const qint64 seq = static_cast<qint64>(obj.value(QStringLiteral("seq")).toDouble(0));
             m[QStringLiteral("seq")] = seq;
             if (seq > maxSeq) maxSeq = seq;
@@ -1744,6 +1797,9 @@ void SecurityBridge::loadMessages(const QString& conversationId, qint64 beforeSe
         });
         chatMessages_ = parsed;
         saveMessagesCacheToDisk(conversationId, chatMessages_);
+        if (root.contains(QStringLiteral("pinnedMessages"))) {
+            applyPinnedSummaries(root.value(QStringLiteral("pinnedMessages")).toArray(), conversationId);
+        }
         emit chatMessagesChanged();
 
         if (maxSeq > 0) {
@@ -1769,7 +1825,9 @@ void SecurityBridge::sendChatMessage(
     const QString& stickerTitle,
     const QString& mediaUrl,
     const QString& mediaMime,
-    bool viewOnce
+    bool viewOnce,
+    const QString& replyToMessageId,
+    const QString& forwardedFromName
 ) {
     const QString cid = activeConversation_.value(QStringLiteral("conversationId")).toString();
     if (cid.isEmpty()) return;
@@ -1782,6 +1840,9 @@ void SecurityBridge::sendChatMessage(
     const QString sanitized = QString::fromStdString(telefam::core::sanitize_chat_message(text.toStdString(), 4096));
     if (envelopeType == QStringLiteral("TEXT") && sanitized.trimmed().isEmpty()) return;
 
+    const QString cleanForward = QString::fromStdString(
+        telefam::core::sanitize_forward_label(forwardedFromName.toStdString())
+    );
     const QString clientId = QStringLiteral("desk_") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     const QString cipherB64 = encryptSimplePayloadEnvelope(sanitized.isEmpty() ? stickerTitle : sanitized);
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
@@ -1793,11 +1854,18 @@ void SecurityBridge::sendChatMessage(
     optimistic[QStringLiteral("envelopeType")] = envelopeType;
     optimistic[QStringLiteral("plaintext")] = sanitized;
     optimistic[QStringLiteral("mediaUrl")] = mediaUrl;
+    optimistic[QStringLiteral("stickerId")] = stickerId;
     optimistic[QStringLiteral("stickerTitle")] = stickerTitle;
+    optimistic[QStringLiteral("mediaMime")] = mediaMime;
     optimistic[QStringLiteral("viewOnce")] = viewOnce;
     optimistic[QStringLiteral("viewOnceConsumed")] = false;
     optimistic[QStringLiteral("isRead")] = false;
     optimistic[QStringLiteral("queued")] = true;
+    optimistic[QStringLiteral("replyToMessageId")] = replyToMessageId;
+    optimistic[QStringLiteral("forwardedFromName")] = cleanForward;
+    optimistic[QStringLiteral("editedAtEpochMs")] = static_cast<qint64>(0);
+    optimistic[QStringLiteral("isPinned")] = false;
+    optimistic[QStringLiteral("reactions")] = QVariantList();
     optimistic[QStringLiteral("seq")] = 0;
     optimistic[QStringLiteral("createdAtEpochMs")] = nowMs;
     chatMessages_.append(optimistic);
@@ -1814,6 +1882,8 @@ void SecurityBridge::sendChatMessage(
     job[QStringLiteral("mediaUrl")] = mediaUrl;
     job[QStringLiteral("mediaMime")] = mediaMime;
     job[QStringLiteral("viewOnce")] = viewOnce;
+    if (!replyToMessageId.isEmpty()) job[QStringLiteral("replyToMessageId")] = replyToMessageId;
+    if (!cleanForward.isEmpty()) job[QStringLiteral("forwardedFromName")] = cleanForward;
 
     QVariantList outbox = readChatOutboxFromDisk();
     outbox.append(job);
@@ -1850,6 +1920,12 @@ void SecurityBridge::sendOutboxJob(const QVariantMap& job) {
     if (!job.value(QStringLiteral("mediaMime")).toString().isEmpty()) {
         body[QStringLiteral("mediaMime")] = job.value(QStringLiteral("mediaMime")).toString();
     }
+    if (!job.value(QStringLiteral("replyToMessageId")).toString().isEmpty()) {
+        body[QStringLiteral("replyToMessageId")] = job.value(QStringLiteral("replyToMessageId")).toString();
+    }
+    if (!job.value(QStringLiteral("forwardedFromName")).toString().isEmpty()) {
+        body[QStringLiteral("forwardedFromName")] = job.value(QStringLiteral("forwardedFromName")).toString();
+    }
 
     QNetworkRequest req(QUrl(apiBaseUrl() + QStringLiteral("/v1/chats/") + cid + QStringLiteral("/messages")));
     req.setTransferTimeout(8000);
@@ -1871,6 +1947,303 @@ void SecurityBridge::sendOutboxJob(const QVariantMap& job) {
             loadChats(false, QString());
         }
     });
+}
+
+void SecurityBridge::applyPinnedSummaries(const QJsonArray& arr, const QString& conversationId) {
+    QVariantList nextPins;
+    QSet<QString> pinIds;
+    for (const auto& v : arr) {
+        if (nextPins.size() >= 3) break;
+        const QJsonObject obj = v.toObject();
+        const QString mid = obj.value(QStringLiteral("messageId")).toString();
+        const QString env = obj.value(QStringLiteral("envelopeType")).toString();
+        QString preview = obj.value(QStringLiteral("stickerTitle")).toString();
+        if (env == QStringLiteral("VOICE")) {
+            preview = QStringLiteral("Voice message");
+        } else if (env == QStringLiteral("TEXT")) {
+            preview = decryptPayloadEnvelope(obj.value(QStringLiteral("ciphertextB64")).toString());
+        } else if (preview.isEmpty()) {
+            preview = env;
+        }
+        QVariantMap pinMap;
+        pinMap[QStringLiteral("messageId")] = mid;
+        pinMap[QStringLiteral("conversationId")] = obj.value(QStringLiteral("conversationId")).toString(conversationId);
+        pinMap[QStringLiteral("previewText")] = preview;
+        pinMap[QStringLiteral("pinnedAtEpochMs")] = static_cast<qint64>(obj.value(QStringLiteral("pinnedAtEpochMs")).toDouble(0));
+        nextPins.append(pinMap);
+        pinIds.insert(mid);
+    }
+    pinnedMessages_ = nextPins;
+    for (int i = 0; i < chatMessages_.size(); ++i) {
+        QVariantMap m = chatMessages_[i].toMap();
+        m[QStringLiteral("isPinned")] = pinIds.contains(m.value(QStringLiteral("id")).toString());
+        chatMessages_[i] = m;
+    }
+    saveMessagesCacheToDisk(conversationId, chatMessages_);
+    emit pinnedMessagesChanged();
+    emit chatMessagesChanged();
+}
+
+void SecurityBridge::removeMessageLocally(const QString& conversationId, const QString& messageId) {
+    QVariantList remaining;
+    for (const auto& item : chatMessages_) {
+        QVariantMap m = item.toMap();
+        if (m.value(QStringLiteral("id")).toString() == messageId) continue;
+        if (m.value(QStringLiteral("replyToMessageId")).toString() == messageId) {
+            m[QStringLiteral("replyToMessageId")] = QString();
+        }
+        remaining.append(m);
+    }
+    chatMessages_ = remaining;
+    QVariantList nextPins;
+    for (const auto& p : pinnedMessages_) {
+        if (p.toMap().value(QStringLiteral("messageId")).toString() != messageId) nextPins.append(p);
+    }
+    pinnedMessages_ = nextPins;
+    saveMessagesCacheToDisk(conversationId, chatMessages_);
+    emit pinnedMessagesChanged();
+    emit chatMessagesChanged();
+}
+
+void SecurityBridge::triggerVaporizeRemoval(const QString& conversationId, const QString& messageId) {
+    if (!vaporizingMessageIds_.contains(messageId)) {
+        vaporizingMessageIds_.append(messageId);
+        emit chatMessagesChanged();
+    }
+    QTimer::singleShot(720, this, [this, conversationId, messageId]() {
+        vaporizingMessageIds_.removeAll(messageId);
+        removeMessageLocally(conversationId, messageId);
+    });
+}
+
+void SecurityBridge::reactToMessage(const QString& conversationId, const QString& messageId, const QString& emoji) {
+    if (conversationId.isEmpty() || messageId.isEmpty() || accessToken_.isEmpty()) return;
+    const QString cleanEmoji = QString::fromStdString(telefam::core::sanitize_emoji_reaction(emoji.toStdString()));
+    if (cleanEmoji.isEmpty()) return;
+
+    QJsonObject body;
+    body[QStringLiteral("emoji")] = cleanEmoji;
+    QNetworkRequest req(QUrl(apiBaseUrl() + QStringLiteral("/v1/chats/") + conversationId + QStringLiteral("/messages/") + messageId + QStringLiteral("/reaction")));
+    req.setTransferTimeout(8000);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setRawHeader("Authorization", QByteArray("Bearer ") + accessToken_.toUtf8());
+    auto* reply = networkManager_.put(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, conversationId, messageId]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray payload = reply->readAll();
+        reply->deleteLater();
+        if (code == 429) {
+            emit maskedErrorOccurred(QStringLiteral("Error has occurred, try again later"));
+            return;
+        }
+        if (code < 200 || code >= 300) {
+            emit maskedErrorOccurred(maskServerError(lastServerReachable_));
+            return;
+        }
+        const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+        QVariantList rList;
+        for (const auto& rv : obj.value(QStringLiteral("reactions")).toArray()) {
+            rList.append(rv.toObject().toVariantMap());
+        }
+        for (int i = 0; i < chatMessages_.size(); ++i) {
+            QVariantMap m = chatMessages_[i].toMap();
+            if (m.value(QStringLiteral("id")).toString() == messageId) {
+                m[QStringLiteral("reactions")] = rList;
+                chatMessages_[i] = m;
+            }
+        }
+        saveMessagesCacheToDisk(conversationId, chatMessages_);
+        emit chatMessagesChanged();
+    });
+}
+
+void SecurityBridge::editChatMessage(const QString& conversationId, const QString& messageId, const QString& newPlaintext) {
+    if (conversationId.isEmpty() || messageId.isEmpty() || accessToken_.isEmpty()) return;
+    const QString sanitized = QString::fromStdString(telefam::core::sanitize_chat_message(newPlaintext.toStdString(), 4096));
+    if (sanitized.trimmed().isEmpty()) return;
+
+    QJsonObject body;
+    body[QStringLiteral("ciphertextB64")] = encryptSimplePayloadEnvelope(sanitized);
+    body[QStringLiteral("signalMessageType")] = 3;
+    QNetworkRequest req(QUrl(apiBaseUrl() + QStringLiteral("/v1/chats/") + conversationId + QStringLiteral("/messages/") + messageId));
+    req.setTransferTimeout(8000);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setRawHeader("Authorization", QByteArray("Bearer ") + accessToken_.toUtf8());
+    auto* reply = networkManager_.sendCustomRequest(req, "PATCH", QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, conversationId, messageId, sanitized]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray payload = reply->readAll();
+        reply->deleteLater();
+        if (code == 429) {
+            emit maskedErrorOccurred(QStringLiteral("Error has occurred, try again later"));
+            return;
+        }
+        if (code < 200 || code >= 300) {
+            emit maskedErrorOccurred(maskServerError(lastServerReachable_));
+            return;
+        }
+        const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+        const qint64 editedAt = static_cast<qint64>(obj.value(QStringLiteral("editedAtEpochMs")).toDouble(QDateTime::currentMSecsSinceEpoch()));
+        for (int i = 0; i < chatMessages_.size(); ++i) {
+            QVariantMap m = chatMessages_[i].toMap();
+            if (m.value(QStringLiteral("id")).toString() == messageId) {
+                m[QStringLiteral("plaintext")] = sanitized;
+                m[QStringLiteral("editedAtEpochMs")] = editedAt;
+                chatMessages_[i] = m;
+            }
+        }
+        saveMessagesCacheToDisk(conversationId, chatMessages_);
+        emit chatMessagesChanged();
+    });
+}
+
+void SecurityBridge::pinChatMessage(const QString& conversationId, const QString& messageId, bool replaceOldest) {
+    if (conversationId.isEmpty() || messageId.isEmpty() || accessToken_.isEmpty()) return;
+    QJsonObject body;
+    body[QStringLiteral("replaceOldest")] = replaceOldest;
+    QNetworkRequest req(QUrl(apiBaseUrl() + QStringLiteral("/v1/chats/") + conversationId + QStringLiteral("/messages/") + messageId + QStringLiteral("/pin")));
+    req.setTransferTimeout(8000);
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    req.setRawHeader("Authorization", QByteArray("Bearer ") + accessToken_.toUtf8());
+    auto* reply = networkManager_.post(req, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply, conversationId, messageId]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray payload = reply->readAll();
+        reply->deleteLater();
+        if (code == 409) {
+            emit pinLimitReached(messageId);
+            return;
+        }
+        if (code == 429) {
+            emit maskedErrorOccurred(QStringLiteral("Error has occurred, try again later"));
+            return;
+        }
+        if (code < 200 || code >= 300) {
+            emit maskedErrorOccurred(maskServerError(lastServerReachable_));
+            return;
+        }
+        const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+        applyPinnedSummaries(obj.value(QStringLiteral("pinnedMessages")).toArray(), conversationId);
+    });
+}
+
+void SecurityBridge::unpinChatMessage(const QString& conversationId, const QString& messageId) {
+    if (conversationId.isEmpty() || messageId.isEmpty() || accessToken_.isEmpty()) return;
+    QNetworkRequest req(QUrl(apiBaseUrl() + QStringLiteral("/v1/chats/") + conversationId + QStringLiteral("/messages/") + messageId + QStringLiteral("/pin")));
+    req.setTransferTimeout(8000);
+    req.setRawHeader("Authorization", QByteArray("Bearer ") + accessToken_.toUtf8());
+    auto* reply = networkManager_.deleteResource(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, conversationId]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray payload = reply->readAll();
+        reply->deleteLater();
+        if (code >= 200 && code < 300) {
+            const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+            applyPinnedSummaries(obj.value(QStringLiteral("pinnedMessages")).toArray(), conversationId);
+        } else {
+            emit maskedErrorOccurred(maskServerError(lastServerReachable_));
+        }
+    });
+}
+
+void SecurityBridge::deleteChatMessage(const QString& conversationId, const QString& messageId, const QString& scope) {
+    if (conversationId.isEmpty() || messageId.isEmpty() || accessToken_.isEmpty()) return;
+    const QString cleanScope = (scope == QStringLiteral("everyone")) ? QStringLiteral("everyone") : QStringLiteral("me");
+    QUrl url(apiBaseUrl() + QStringLiteral("/v1/chats/") + conversationId + QStringLiteral("/messages/") + messageId);
+    QUrlQuery q;
+    q.addQueryItem(QStringLiteral("scope"), cleanScope);
+    url.setQuery(q);
+
+    QNetworkRequest req(url);
+    req.setTransferTimeout(8000);
+    req.setRawHeader("Authorization", QByteArray("Bearer ") + accessToken_.toUtf8());
+    auto* reply = networkManager_.deleteResource(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, conversationId, messageId, cleanScope]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        reply->deleteLater();
+        if (code == 429) {
+            emit maskedErrorOccurred(QStringLiteral("Error has occurred, try again later"));
+            return;
+        }
+        if (code < 200 || code >= 300) {
+            emit maskedErrorOccurred(maskServerError(lastServerReachable_));
+            return;
+        }
+        if (cleanScope == QStringLiteral("everyone")) {
+            triggerVaporizeRemoval(conversationId, messageId);
+        } else {
+            removeMessageLocally(conversationId, messageId);
+        }
+        loadChats(false, QString());
+    });
+}
+
+void SecurityBridge::forwardChatMessage(
+    const QString& targetConversationId,
+    const QString& targetPeerUserId,
+    const QVariantMap& sourceMessage
+) {
+    Q_UNUSED(targetPeerUserId);
+    if (targetConversationId.isEmpty() || sourceMessage.value(QStringLiteral("viewOnce")).toBool(false)) return;
+    const QString cleanForward = QString::fromStdString(telefam::core::sanitize_forward_label(displayName_.toStdString()));
+    const QString envType = sourceMessage.value(QStringLiteral("envelopeType")).toString(QStringLiteral("TEXT"));
+    const QString text = sourceMessage.value(QStringLiteral("plaintext")).toString();
+    const QString stickerId = sourceMessage.value(QStringLiteral("stickerId")).toString();
+    const QString stickerTitle = sourceMessage.value(QStringLiteral("stickerTitle")).toString();
+    const QString mediaUrl = sourceMessage.value(QStringLiteral("mediaUrl")).toString();
+    const QString mediaMime = sourceMessage.value(QStringLiteral("mediaMime")).toString();
+
+    const QString clientId = QStringLiteral("desk_") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QString cipherB64 = encryptSimplePayloadEnvelope(text.isEmpty() ? stickerTitle : text);
+
+    QVariantMap job;
+    job[QStringLiteral("clientMessageId")] = clientId;
+    job[QStringLiteral("conversationId")] = targetConversationId;
+    job[QStringLiteral("envelopeType")] = envType;
+    job[QStringLiteral("ciphertextB64")] = cipherB64;
+    job[QStringLiteral("stickerId")] = stickerId;
+    job[QStringLiteral("stickerTitle")] = stickerTitle;
+    job[QStringLiteral("mediaUrl")] = mediaUrl;
+    job[QStringLiteral("mediaMime")] = mediaMime;
+    job[QStringLiteral("viewOnce")] = false;
+    job[QStringLiteral("forwardedFromName")] = cleanForward;
+
+    QVariantList outbox = readChatOutboxFromDisk();
+    outbox.append(job);
+    saveChatOutboxToDisk(outbox);
+    sendOutboxJob(job);
+    emit profileActionToast(QStringLiteral("Forwarded"));
+}
+
+void SecurityBridge::forwardChatMessageToUser(const QString& targetUserId, const QVariantMap& sourceMessage) {
+    if (targetUserId.trimmed().isEmpty() || accessToken_.isEmpty() || sourceMessage.value(QStringLiteral("viewOnce")).toBool(false)) return;
+    QNetworkRequest req(QUrl(apiBaseUrl() + QStringLiteral("/v1/chats/direct/") + targetUserId));
+    req.setTransferTimeout(8000);
+    req.setRawHeader("Authorization", QByteArray("Bearer ") + accessToken_.toUtf8());
+    auto* reply = networkManager_.post(req, QByteArray());
+    connect(reply, &QNetworkReply::finished, this, [this, reply, sourceMessage]() {
+        const int code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        const QByteArray payload = reply->readAll();
+        reply->deleteLater();
+        if (code < 200 || code >= 300) {
+            emit maskedErrorOccurred(maskServerError(lastServerReachable_));
+            return;
+        }
+        const QJsonObject obj = QJsonDocument::fromJson(payload).object();
+        const QString cid = obj.value(QStringLiteral("conversationId")).toString();
+        const QString pid = obj.value(QStringLiteral("peerUserId")).toString();
+        if (!cid.isEmpty()) forwardChatMessage(cid, pid, sourceMessage);
+    });
+}
+
+QString SecurityBridge::systemLanguageCode() const {
+    return QLocale::languageToCode(QLocale::system().language()).toLower();
+}
+
+QString SecurityBridge::checkOnDeviceTranslationStatus(const QString& text) const {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) return QStringLiteral("UNAVAILABLE");
+    return QStringLiteral("OFFLINE_UNAVAILABLE:%1").arg(systemLanguageCode().toUpper());
 }
 
 void SecurityBridge::consumeViewOnceMessage(const QString& conversationId, const QString& messageId) {

@@ -12,8 +12,10 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,12 +26,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -253,26 +258,25 @@ fun TelefamMessageActionOverlay(
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.56f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss
-                )
-                .padding(horizontal = 18.dp),
+            modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
         ) {
-            Column(
-                horizontalAlignment = if (isMine) Alignment.End else Alignment.Start,
+            Box(
                 modifier = Modifier
-                    .widthIn(max = 350.dp)
+                    .matchParentSize()
+                    .background(Color.Black.copy(alpha = 0.56f))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = {}
+                        onClick = onDismiss
                     )
+            )
+            Column(
+                horizontalAlignment = if (isMine) Alignment.End else Alignment.Start,
+                modifier = Modifier
+                    .padding(horizontal = 18.dp, vertical = 12.dp)
+                    .widthIn(max = 350.dp)
+                    .verticalScroll(rememberScrollState())
             ) {
                 // Floating Reaction Pill matching reference design
                 Surface(
@@ -396,9 +400,10 @@ fun TelefamMessageActionOverlay(
                             )
                         }
                         if (isText) {
+                            val showingTranslated = translationState?.translatedText != null && !translationState.showOriginal
                             MessageActionMenuRow(
                                 icon = Lucide.Languages,
-                                label = if (hasTranslatedText && !translationState!!.showOriginal) {
+                                label = if (showingTranslated) {
                                     stringResource(R.string.chats_action_show_original)
                                 } else {
                                     stringResource(R.string.chats_action_translate)
@@ -788,3 +793,71 @@ fun VaporizeMessageWrapper(
         }
     }
 }
+
+@Composable
+fun TelefamWrapFlowRow(
+    modifier: Modifier = Modifier,
+    horizontalGap: Dp = 6.dp,
+    verticalGap: Dp = 6.dp,
+    content: @Composable () -> Unit
+) {
+    Layout(
+        content = content,
+        modifier = modifier
+    ) { measurables, constraints ->
+        val hGapPx = horizontalGap.roundToPx()
+        val vGapPx = verticalGap.roundToPx()
+        val maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth else Int.MAX_VALUE
+        val childConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+
+        val rows = mutableListOf<List<Placeable>>()
+        val rowHeights = mutableListOf<Int>()
+        var currentRow = mutableListOf<Placeable>()
+        var currentRowWidth = 0
+        var currentRowHeight = 0
+
+        measurables.forEach { measurable ->
+            val placeable = measurable.measure(childConstraints)
+            val needed = if (currentRow.isEmpty()) placeable.width else hGapPx + placeable.width
+            if (currentRow.isNotEmpty() && currentRowWidth + needed > maxWidth) {
+                rows.add(currentRow)
+                rowHeights.add(currentRowHeight)
+                currentRow = mutableListOf(placeable)
+                currentRowWidth = placeable.width
+                currentRowHeight = placeable.height
+            } else {
+                currentRow.add(placeable)
+                currentRowWidth += needed
+                currentRowHeight = maxOf(currentRowHeight, placeable.height)
+            }
+        }
+        if (currentRow.isNotEmpty()) {
+            rows.add(currentRow)
+            rowHeights.add(currentRowHeight)
+        }
+
+        val totalWidth = if (rows.isEmpty()) 0 else {
+            val widest = rows.maxOf { row ->
+                row.sumOf { it.width } + ((row.size - 1).coerceAtLeast(0) * hGapPx)
+            }
+            widest.coerceIn(constraints.minWidth, constraints.maxWidth)
+        }
+        val totalHeight = if (rows.isEmpty()) 0 else {
+            (rowHeights.sum() + ((rows.size - 1).coerceAtLeast(0) * vGapPx))
+                .coerceIn(constraints.minHeight, constraints.maxHeight)
+        }
+
+        layout(totalWidth, totalHeight) {
+            var y = 0
+            rows.forEachIndexed { rowIndex, row ->
+                var x = 0
+                row.forEach { placeable ->
+                    placeable.placeRelative(x = x, y = y)
+                    x += placeable.width + hGapPx
+                }
+                y += rowHeights[rowIndex] + vGapPx
+            }
+        }
+    }
+}
+

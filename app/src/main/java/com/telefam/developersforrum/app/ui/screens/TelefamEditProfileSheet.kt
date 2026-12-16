@@ -173,9 +173,9 @@ fun TelefamEditProfileSheet(
                 color = MaterialTheme.colorScheme.onSurface
             )
             val genderOptions = listOf("Female", "Male", "Non-binary", "Prefer not to say")
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            TelefamWrapFlowRow(
+                horizontalGap = 8.dp,
+                verticalGap = 8.dp
             ) {
                 genderOptions.forEach { option ->
                     val selected = gender == option

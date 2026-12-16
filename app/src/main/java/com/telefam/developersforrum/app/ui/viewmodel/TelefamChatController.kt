@@ -992,35 +992,39 @@ class TelefamChatController(
                     )
             )
         }
-			scope.launch {
-				val outcome = translator.translateToDeviceLocale(msg.plaintext)
-				_state.update { st ->
-					val uiState = when (outcome) {
-						is OnDeviceTranslationResult.Translated -> MessageTranslationUiState(
+        scope.launch {
+            val outcome = translator.translateToDeviceLocale(msg.plaintext)
+            _state.update { st ->
+                var notice: String? = st.chatActionNotice
+                val uiState = when (outcome) {
+                    is OnDeviceTranslationResult.Translated -> MessageTranslationUiState(
                         isLoading = false,
                         translatedText = outcome.translatedText,
                         sourceLangTag = outcome.sourceLanguageTag,
                         targetLangTag = outcome.targetLanguageTag,
                         showOriginal = false
                     )
-						is OnDeviceTranslationResult.AlreadyTargetLanguage -> MessageTranslationUiState(
-                        isLoading = false,
-                        statusNotice = "SAME_LANGUAGE"
-                    )
-						OnDeviceTranslationResult.ModelUnavailableOffline -> MessageTranslationUiState(
-                        isLoading = false,
-                        statusNotice = "OFFLINE_MODEL"
-                    )
-						is OnDeviceTranslationResult.UnsupportedLanguage -> MessageTranslationUiState(
-							isLoading = false,
-							statusNotice = "UNSUPPORTED"
-						)
-						OnDeviceTranslationResult.Failed -> MessageTranslationUiState(
-							isLoading = false,
-							statusNotice = "FAILED"
-						)
+                    is OnDeviceTranslationResult.AlreadyTargetLanguage -> {
+                        notice = "TRANSLATE_SAME"
+                        MessageTranslationUiState(isLoading = false, statusNotice = "SAME_LANGUAGE")
+                    }
+                    OnDeviceTranslationResult.ModelUnavailableOffline -> {
+                        notice = "TRANSLATE_OFFLINE"
+                        MessageTranslationUiState(isLoading = false, statusNotice = "OFFLINE_MODEL")
+                    }
+                    is OnDeviceTranslationResult.UnsupportedLanguage -> {
+                        notice = "TRANSLATE_UNSUPPORTED"
+                        MessageTranslationUiState(isLoading = false, statusNotice = "UNSUPPORTED")
+                    }
+                    OnDeviceTranslationResult.Failed -> {
+                        notice = "ERROR"
+                        MessageTranslationUiState(isLoading = false, statusNotice = "FAILED")
+                    }
                 }
-                st.copy(translationsByMessageId = st.translationsByMessageId + (msg.id to uiState))
+                st.copy(
+                    translationsByMessageId = st.translationsByMessageId + (msg.id to uiState),
+                    chatActionNotice = notice
+                )
             }
         }
     }

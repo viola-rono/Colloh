@@ -100,6 +100,27 @@ data class ChatsPageResponse(
 )
 
 @Serializable
+data class MessageReactionDto(
+    val emoji: String,
+    val userId: String,
+    val updatedAtEpochMs: Long
+)
+
+@Serializable
+data class PinnedMessageSummaryDto(
+    val messageId: String,
+    val conversationId: String,
+    val senderId: String,
+    val seq: Long,
+    val envelopeType: String,
+    val ciphertextB64: String,
+    val signalMessageType: Int = 3,
+    val stickerTitle: String? = null,
+    val pinnedBy: String,
+    val pinnedAtEpochMs: Long
+)
+
+@Serializable
 data class OpenDirectChatResponse(
     val conversationId: String,
     val peerUserId: String,
@@ -114,7 +135,8 @@ data class OpenDirectChatResponse(
     val disappearingTtlSec: Long = 0L,
     val isBlockedByViewer: Boolean = false,
     val hasBlockedViewer: Boolean = false,
-    val unreadCount: Int = 0
+    val unreadCount: Int = 0,
+    val pinnedMessages: List<PinnedMessageSummaryDto> = emptyList()
 )
 
 @Serializable
@@ -130,7 +152,9 @@ data class SendMessageRequest(
     val stickerTitle: String? = null,
     val durationMs: Int = 0,
     val waveformCsv: String? = null,
-    val viewOnce: Boolean = false
+    val viewOnce: Boolean = false,
+    val replyToMessageId: String? = null,
+    val forwardedFromName: String? = null
 )
 
 @Serializable
@@ -155,6 +179,11 @@ data class ChatMessageDto(
     val viewOnceConsumed: Boolean = false,
     val isDelivered: Boolean = true,
     val isRead: Boolean = false,
+    val replyToMessageId: String? = null,
+    val forwardedFromName: String? = null,
+    val editedAtEpochMs: Long? = null,
+    val reactions: List<MessageReactionDto> = emptyList(),
+    val isPinned: Boolean = false,
     val expiresAtEpochMs: Long? = null,
     val createdAtEpochMs: Long
 )
@@ -165,7 +194,48 @@ data class ChatMessagesPageResponse(
     val items: List<ChatMessageDto>,
     val nextBeforeSeq: Long,
     val hasMore: Boolean,
-    val serverEpochMs: Long
+    val serverEpochMs: Long,
+    val pinnedMessages: List<PinnedMessageSummaryDto> = emptyList()
+)
+
+@Serializable
+data class ReactMessageRequest(
+    val emoji: String
+)
+
+@Serializable
+data class ReactMessageResponse(
+    val messageId: String,
+    val reactions: List<MessageReactionDto>,
+    val serverEpochMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class EditMessageRequest(
+    val ciphertextB64: String,
+    val signalMessageType: Int = 3
+)
+
+@Serializable
+data class PinMessageRequest(
+    val replaceOldest: Boolean = false
+)
+
+@Serializable
+data class PinMessagesResponse(
+    val conversationId: String,
+    val pinnedMessages: List<PinnedMessageSummaryDto>,
+    val serverEpochMs: Long = System.currentTimeMillis()
+)
+
+@Serializable
+data class DeleteMessageResponse(
+    val scope: String,
+    val messageId: String,
+    val conversationId: String,
+    val unreadCount: Int? = null,
+    val totalUnreadCount: Int? = null,
+    val serverEpochMs: Long = System.currentTimeMillis()
 )
 
 @Serializable
@@ -254,6 +324,11 @@ data class ChatWsServerFrame(
     val conversationId: String? = null,
     val actorUserId: String? = null,
     val message: ChatMessageDto? = null,
+    val messageId: String? = null,
+    val reactions: List<MessageReactionDto>? = null,
+    val pinnedMessages: List<PinnedMessageSummaryDto>? = null,
+    val deletedScope: String? = null,
+    val unreadCount: Int? = null,
     val upToSeq: Long? = null,
     val totalUnreadCount: Int? = null,
     val consumedMessageId: String? = null,

@@ -116,6 +116,38 @@ public struct AppleChatsPageDto: Codable, Sendable {
     public let serverEpochMs: Int64
 }
 
+public struct AppleMessageReactionDto: Codable, Equatable, Hashable, Sendable {
+    public let emoji: String
+    public let userId: String
+    public let updatedAtEpochMs: Int64
+}
+
+public struct ApplePinnedMessageSummaryDto: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String { messageId }
+    public let messageId: String
+    public let conversationId: String
+    public let senderId: String
+    public let seq: Int64
+    public let envelopeType: String
+    public let ciphertextB64: String
+    public let signalMessageType: Int
+    public let stickerTitle: String?
+    public let pinnedBy: String
+    public let pinnedAtEpochMs: Int64
+}
+
+public struct ApplePinnedMessage: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { messageId }
+    public let messageId: String
+    public let conversationId: String
+    public let senderId: String
+    public let seq: Int64
+    public let envelopeType: String
+    public let previewText: String
+    public let pinnedBy: String
+    public let pinnedAtEpochMs: Int64
+}
+
 public struct AppleOpenDirectChatDto: Codable, Sendable {
     public let conversationId: String
     public let peerUserId: String
@@ -131,6 +163,7 @@ public struct AppleOpenDirectChatDto: Codable, Sendable {
     public let isBlockedByViewer: Bool
     public let hasBlockedViewer: Bool
     public let unreadCount: Int
+    public let pinnedMessages: [ApplePinnedMessageSummaryDto]?
 }
 
 public struct AppleChatMessage: Codable, Identifiable, Equatable, Sendable {
@@ -152,8 +185,96 @@ public struct AppleChatMessage: Codable, Identifiable, Equatable, Sendable {
     public var viewOnce: Bool
     public var viewOnceConsumed: Bool
     public var syncState: String // QUEUED, SENT, DELIVERED, READ, FAILED
+    public var replyToMessageId: String?
+    public var forwardedFromName: String?
+    public var editedAtEpochMs: Int64?
+    public var reactions: [AppleMessageReactionDto]
+    public var isPinned: Bool
     public var expiresAtEpochMs: Int64?
     public let createdAtEpochMs: Int64
+
+    public init(
+        id: String,
+        conversationId: String,
+        clientMessageId: String,
+        senderId: String,
+        recipientUserId: String,
+        seq: Int64,
+        envelopeType: String,
+        plaintext: String,
+        mediaUrl: String?,
+        localMediaPath: String?,
+        mediaMime: String?,
+        stickerId: String?,
+        stickerTitle: String?,
+        durationMs: Int,
+        waveform: [Int],
+        viewOnce: Bool,
+        viewOnceConsumed: Bool,
+        syncState: String,
+        replyToMessageId: String? = nil,
+        forwardedFromName: String? = nil,
+        editedAtEpochMs: Int64? = nil,
+        reactions: [AppleMessageReactionDto] = [],
+        isPinned: Bool = false,
+        expiresAtEpochMs: Int64?,
+        createdAtEpochMs: Int64
+    ) {
+        self.id = id
+        self.conversationId = conversationId
+        self.clientMessageId = clientMessageId
+        self.senderId = senderId
+        self.recipientUserId = recipientUserId
+        self.seq = seq
+        self.envelopeType = envelopeType
+        self.plaintext = plaintext
+        self.mediaUrl = mediaUrl
+        self.localMediaPath = localMediaPath
+        self.mediaMime = mediaMime
+        self.stickerId = stickerId
+        self.stickerTitle = stickerTitle
+        self.durationMs = durationMs
+        self.waveform = waveform
+        self.viewOnce = viewOnce
+        self.viewOnceConsumed = viewOnceConsumed
+        self.syncState = syncState
+        self.replyToMessageId = replyToMessageId
+        self.forwardedFromName = forwardedFromName
+        self.editedAtEpochMs = editedAtEpochMs
+        self.reactions = reactions
+        self.isPinned = isPinned
+        self.expiresAtEpochMs = expiresAtEpochMs
+        self.createdAtEpochMs = createdAtEpochMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        conversationId = try c.decode(String.self, forKey: .conversationId)
+        clientMessageId = try c.decode(String.self, forKey: .clientMessageId)
+        senderId = try c.decode(String.self, forKey: .senderId)
+        recipientUserId = try c.decode(String.self, forKey: .recipientUserId)
+        seq = try c.decode(Int64.self, forKey: .seq)
+        envelopeType = try c.decode(String.self, forKey: .envelopeType)
+        plaintext = try c.decode(String.self, forKey: .plaintext)
+        mediaUrl = try c.decodeIfPresent(String.self, forKey: .mediaUrl)
+        localMediaPath = try c.decodeIfPresent(String.self, forKey: .localMediaPath)
+        mediaMime = try c.decodeIfPresent(String.self, forKey: .mediaMime)
+        stickerId = try c.decodeIfPresent(String.self, forKey: .stickerId)
+        stickerTitle = try c.decodeIfPresent(String.self, forKey: .stickerTitle)
+        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs) ?? 0
+        waveform = try c.decodeIfPresent([Int].self, forKey: .waveform) ?? []
+        viewOnce = try c.decodeIfPresent(Bool.self, forKey: .viewOnce) ?? false
+        viewOnceConsumed = try c.decodeIfPresent(Bool.self, forKey: .viewOnceConsumed) ?? false
+        syncState = try c.decodeIfPresent(String.self, forKey: .syncState) ?? "DELIVERED"
+        replyToMessageId = try c.decodeIfPresent(String.self, forKey: .replyToMessageId)
+        forwardedFromName = try c.decodeIfPresent(String.self, forKey: .forwardedFromName)
+        editedAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .editedAtEpochMs)
+        reactions = try c.decodeIfPresent([AppleMessageReactionDto].self, forKey: .reactions) ?? []
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        expiresAtEpochMs = try c.decodeIfPresent(Int64.self, forKey: .expiresAtEpochMs)
+        createdAtEpochMs = try c.decode(Int64.self, forKey: .createdAtEpochMs)
+    }
 }
 
 public struct AppleChatMessageDto: Codable, Sendable {
@@ -177,6 +298,11 @@ public struct AppleChatMessageDto: Codable, Sendable {
     public let viewOnceConsumed: Bool
     public let isDelivered: Bool
     public let isRead: Bool
+    public let replyToMessageId: String?
+    public let forwardedFromName: String?
+    public let editedAtEpochMs: Int64?
+    public let reactions: [AppleMessageReactionDto]?
+    public let isPinned: Bool?
     public let expiresAtEpochMs: Int64?
     public let createdAtEpochMs: Int64
 }
@@ -187,6 +313,7 @@ public struct AppleChatMessagesPageDto: Codable, Sendable {
     public let nextBeforeSeq: Int64
     public let hasMore: Bool
     public let serverEpochMs: Int64
+    public let pinnedMessages: [ApplePinnedMessageSummaryDto]?
 }
 
 public struct AppleStickerItem: Codable, Identifiable, Equatable, Sendable {
@@ -231,6 +358,8 @@ public struct ApplePendingChatOutboxItem: Codable, Identifiable, Sendable {
     public let durationMs: Int
     public let waveform: [Int]
     public let viewOnce: Bool
+    public let replyToMessageId: String?
+    public let forwardedFromName: String?
     public let createdAtEpochMs: Int64
 }
 
@@ -241,11 +370,42 @@ public struct AppleChatSettingsDto: Codable, Sendable {
     public let serverEpochMs: Int64
 }
 
+public struct AppleReactMessageResponseDto: Codable, Sendable {
+    public let messageId: String
+    public let reactions: [AppleMessageReactionDto]
+}
+
+public struct ApplePinMessagesResponseDto: Codable, Sendable {
+    public let conversationId: String
+    public let pinnedMessages: [ApplePinnedMessageSummaryDto]
+}
+
+public struct AppleDeleteMessageResponseDto: Codable, Sendable {
+    public let scope: String
+    public let messageId: String
+    public let conversationId: String
+    public let unreadCount: Int?
+    public let totalUnreadCount: Int?
+}
+
+public enum ApplePinOutcome {
+    case success([ApplePinnedMessage])
+    case maxPinsReached
+    case noInternet
+    case rateLimited
+    case maskedError
+}
+
 public struct AppleChatWsServerFrame: Codable, Sendable {
     public let type: String
     public let conversationId: String?
     public let actorUserId: String?
     public let message: AppleChatMessageDto?
+    public let messageId: String?
+    public let reactions: [AppleMessageReactionDto]?
+    public let pinnedMessages: [ApplePinnedMessageSummaryDto]?
+    public let deletedScope: String?
+    public let unreadCount: Int?
     public let upToSeq: Int64?
     public let totalUnreadCount: Int?
     public let consumedMessageId: String?
@@ -713,6 +873,54 @@ public actor TelefamChatEngine {
         }
     }
 
+    public func readCachedPinnedMessages(userId: String, conversationId: String) -> [ApplePinnedMessage] {
+        let scope = scopeHash(userId: userId, deviceId: UIDeviceIdentifierCompat.current())
+        let url = appSupportDir().appendingPathComponent("pins_\(scope)_\(conversationId).json")
+        guard let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([ApplePinnedMessage].self, from: data) else { return [] }
+        return list.sorted { $0.pinnedAtEpochMs < $1.pinnedAtEpochMs }
+    }
+
+    public func saveCachedPinnedMessages(_ items: [ApplePinnedMessage], userId: String, conversationId: String) {
+        let scope = scopeHash(userId: userId, deviceId: UIDeviceIdentifierCompat.current())
+        let url = appSupportDir().appendingPathComponent("pins_\(scope)_\(conversationId).json")
+        if let data = try? JSONEncoder().encode(Array(items.prefix(3))) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtection])
+        }
+    }
+
+    public func mapPinnedSummaries(
+        _ summaries: [ApplePinnedMessageSummaryDto],
+        userId: String,
+        peerUserId: String,
+        conversationId: String
+    ) -> [ApplePinnedMessage] {
+        let cachedById = Dictionary(uniqueKeysWithValues: readCachedMessages(userId: userId, conversationId: conversationId).map { ($0.id, $0) })
+        return summaries.prefix(3).map { s in
+            let preview: String
+            if let existing = cachedById[s.messageId], !existing.plaintext.isEmpty {
+                preview = existing.plaintext
+            } else {
+                let decoded = decodePlainOrDecrypt(userId: userId, peerUserId: peerUserId, ciphertextB64: s.ciphertextB64)
+                switch s.envelopeType.uppercased() {
+                case "VOICE": preview = "Voice message"
+                case "GIF", "STICKER", "CLIP": preview = s.stickerTitle ?? s.envelopeType
+                default: preview = decoded.isEmpty ? "Message" : decoded
+                }
+            }
+            return ApplePinnedMessage(
+                messageId: s.messageId,
+                conversationId: s.conversationId,
+                senderId: s.senderId,
+                seq: s.seq,
+                envelopeType: s.envelopeType,
+                previewText: preview,
+                pinnedBy: s.pinnedBy,
+                pinnedAtEpochMs: s.pinnedAtEpochMs
+            )
+        }
+    }
+
     public func fetchMessages(session: AppleSessionModel, conversationId: String, peerUserId: String, beforeSeq: Int64 = 0, limit: Int = 30) async -> AppleProfileMutationOutcome<([AppleChatMessage], Bool, Int64)> {
         guard await TelefamAppleSecurity.shared.verifyServerReachability() else { return .noInternet }
         let base = await TelefamAppleSecurity.shared.apiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -732,8 +940,18 @@ public actor TelefamChatEngine {
             if code == 429 { return .rateLimited }
             guard (200...299).contains(code) else { return .maskedError }
             let page = try JSONDecoder().decode(AppleChatMessagesPageDto.self, from: data)
+            let existing = readCachedMessages(userId: session.userId, conversationId: conversationId)
+            let existingById = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
             let mapped: [AppleChatMessage] = page.items.map { dto in
-                let plain = (dto.viewOnce && dto.viewOnceConsumed) ? "" : decodePlainOrDecrypt(userId: session.userId, peerUserId: peerUserId, ciphertextB64: dto.ciphertextB64)
+                let prev = existingById[dto.id]
+                let plain: String
+                if dto.viewOnce && dto.viewOnceConsumed {
+                    plain = ""
+                } else if let prev, !prev.plaintext.isEmpty, dto.editedAtEpochMs == nil || dto.editedAtEpochMs == prev.editedAtEpochMs {
+                    plain = prev.plaintext
+                } else {
+                    plain = decodePlainOrDecrypt(userId: session.userId, peerUserId: peerUserId, ciphertextB64: dto.ciphertextB64)
+                }
                 let wave = (dto.waveformCsv ?? "").split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
                 let mUrl = (dto.mediaUrl?.hasPrefix("/") == true) ? "\(base)\(dto.mediaUrl!)" : dto.mediaUrl
                 return AppleChatMessage(
@@ -746,7 +964,7 @@ public actor TelefamChatEngine {
                     envelopeType: dto.envelopeType,
                     plaintext: plain,
                     mediaUrl: mUrl,
-                    localMediaPath: nil,
+                    localMediaPath: prev?.localMediaPath,
                     mediaMime: dto.mediaMime,
                     stickerId: dto.stickerId,
                     stickerTitle: dto.stickerTitle,
@@ -755,14 +973,23 @@ public actor TelefamChatEngine {
                     viewOnce: dto.viewOnce,
                     viewOnceConsumed: dto.viewOnceConsumed,
                     syncState: dto.isRead ? "READ" : "DELIVERED",
+                    replyToMessageId: dto.replyToMessageId,
+                    forwardedFromName: dto.forwardedFromName,
+                    editedAtEpochMs: dto.editedAtEpochMs,
+                    reactions: dto.reactions ?? [],
+                    isPinned: dto.isPinned ?? false,
                     expiresAtEpochMs: dto.expiresAtEpochMs,
                     createdAtEpochMs: dto.createdAtEpochMs
                 )
             }
-            let existing = readCachedMessages(userId: session.userId, conversationId: conversationId)
-            let byId = Dictionary(uniqueKeysWithValues: (existing + mapped).map { ($0.id, $0) })
+            let queued = existing.filter { $0.syncState == "QUEUED" }
+            let byId = Dictionary(uniqueKeysWithValues: (queued + mapped).map { ($0.id, $0) })
             let merged = byId.values.sorted { $0.createdAtEpochMs < $1.createdAtEpochMs }
             saveCachedMessages(merged, userId: session.userId, conversationId: conversationId)
+            if let serverPins = page.pinnedMessages {
+                let mappedPins = mapPinnedSummaries(serverPins, userId: session.userId, peerUserId: peerUserId, conversationId: conversationId)
+                saveCachedPinnedMessages(mappedPins, userId: session.userId, conversationId: conversationId)
+            }
             return .success((merged, page.hasMore, page.nextBeforeSeq))
         } catch {
             return (await TelefamAppleSecurity.shared.verifyServerReachability()) ? .maskedError : .noInternet
@@ -779,7 +1006,9 @@ public actor TelefamChatEngine {
         localAudioUrl: URL? = nil,
         durationMs: Int = 0,
         waveform: [Int] = [],
-        viewOnce: Bool = false
+        viewOnce: Bool = false,
+        replyToMessageId: String? = nil,
+        forwardedFromName: String? = nil
     ) async -> AppleChatMessage {
         let clientId = UUID().uuidString
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
@@ -813,6 +1042,8 @@ public actor TelefamChatEngine {
             viewOnce: viewOnce,
             viewOnceConsumed: false,
             syncState: "QUEUED",
+            replyToMessageId: replyToMessageId,
+            forwardedFromName: forwardedFromName,
             expiresAtEpochMs: nil,
             createdAtEpochMs: nowMs
         )
@@ -835,6 +1066,8 @@ public actor TelefamChatEngine {
             durationMs: durationMs,
             waveform: waveform,
             viewOnce: viewOnce,
+            replyToMessageId: replyToMessageId,
+            forwardedFromName: forwardedFromName,
             createdAtEpochMs: nowMs
         )
         var outbox = readOutbox(userId: session.userId)
@@ -900,6 +1133,8 @@ public actor TelefamChatEngine {
         if let mime = item.mediaMime { payload["mediaMime"] = mime }
         if let sid = item.stickerId { payload["stickerId"] = sid }
         if let stitle = item.stickerTitle { payload["stickerTitle"] = stitle }
+        if let rep = item.replyToMessageId { payload["replyToMessageId"] = rep }
+        if let fwd = item.forwardedFromName { payload["forwardedFromName"] = fwd }
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         guard let (data, resp) = try? await urlSession.data(for: req),
@@ -928,6 +1163,11 @@ public actor TelefamChatEngine {
             viewOnce: dto.viewOnce,
             viewOnceConsumed: dto.viewOnceConsumed,
             syncState: dto.isRead ? "READ" : "DELIVERED",
+            replyToMessageId: dto.replyToMessageId ?? item.replyToMessageId,
+            forwardedFromName: dto.forwardedFromName ?? item.forwardedFromName,
+            editedAtEpochMs: dto.editedAtEpochMs,
+            reactions: dto.reactions ?? [],
+            isPinned: dto.isPinned ?? false,
             expiresAtEpochMs: dto.expiresAtEpochMs,
             createdAtEpochMs: dto.createdAtEpochMs
         )
@@ -936,6 +1176,226 @@ public actor TelefamChatEngine {
         msgs.append(delivered)
         saveCachedMessages(msgs, userId: session.userId, conversationId: item.conversationId)
         return delivered
+    }
+
+    public func reactToMessage(
+        session: AppleSessionModel,
+        conversationId: String,
+        messageId: String,
+        emoji: String
+    ) async -> AppleProfileMutationOutcome<[AppleMessageReactionDto]> {
+        guard await TelefamAppleSecurity.shared.verifyServerReachability() else { return .noInternet }
+        let base = await TelefamAppleSecurity.shared.apiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1/chats/\(conversationId)/messages/\(messageId)/reaction") else { return .maskedError }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "PUT"
+        req.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["emoji": emoji])
+        let urlSession = URLSession(configuration: .ephemeral, delegate: TelefamAppleSecurity.shared, delegateQueue: nil)
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+            if code == 429 { return .rateLimited }
+            if code == 403 { return .forbidden }
+            guard (200...299).contains(code),
+                  let reply = try? JSONDecoder().decode(AppleReactMessageResponseDto.self, from: data) else { return .maskedError }
+            let updated = readCachedMessages(userId: session.userId, conversationId: conversationId).map { m in
+                guard m.id == messageId else { return m }
+                var copy = m; copy.reactions = reply.reactions; return copy
+            }
+            saveCachedMessages(updated, userId: session.userId, conversationId: conversationId)
+            return .success(reply.reactions)
+        } catch {
+            return (await TelefamAppleSecurity.shared.verifyServerReachability()) ? .maskedError : .noInternet
+        }
+    }
+
+    public func editMessage(
+        session: AppleSessionModel,
+        conversationId: String,
+        peerUserId: String,
+        messageId: String,
+        newPlaintext: String
+    ) async -> AppleProfileMutationOutcome<AppleChatMessage> {
+        let trimmed = newPlaintext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .maskedError }
+        guard await TelefamAppleSecurity.shared.verifyServerReachability() else { return .noInternet }
+        let (ctB64, sigType) = encryptEnvelope(userId: session.userId, peerUserId: peerUserId, plaintext: trimmed)
+        let base = await TelefamAppleSecurity.shared.apiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1/chats/\(conversationId)/messages/\(messageId)") else { return .maskedError }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "PATCH"
+        req.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["ciphertextB64": ctB64, "signalMessageType": sigType])
+        let urlSession = URLSession(configuration: .ephemeral, delegate: TelefamAppleSecurity.shared, delegateQueue: nil)
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+            if code == 429 { return .rateLimited }
+            if code == 403 { return .forbidden }
+            guard (200...299).contains(code),
+                  let dto = try? JSONDecoder().decode(AppleChatMessageDto.self, from: data) else { return .maskedError }
+            var finalMsg: AppleChatMessage? = nil
+            let updated = readCachedMessages(userId: session.userId, conversationId: conversationId).map { m -> AppleChatMessage in
+                guard m.id == messageId else { return m }
+                var copy = m
+                copy.plaintext = trimmed
+                copy.editedAtEpochMs = dto.editedAtEpochMs
+                finalMsg = copy
+                return copy
+            }
+            saveCachedMessages(updated, userId: session.userId, conversationId: conversationId)
+            if let finalMsg { return .success(finalMsg) }
+            return .maskedError
+        } catch {
+            return (await TelefamAppleSecurity.shared.verifyServerReachability()) ? .maskedError : .noInternet
+        }
+    }
+
+    public func pinMessage(
+        session: AppleSessionModel,
+        conversationId: String,
+        peerUserId: String,
+        messageId: String,
+        replaceOldest: Bool
+    ) async -> ApplePinOutcome {
+        guard await TelefamAppleSecurity.shared.verifyServerReachability() else { return .noInternet }
+        let base = await TelefamAppleSecurity.shared.apiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1/chats/\(conversationId)/messages/\(messageId)/pin") else { return .maskedError }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "POST"
+        req.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["replaceOldest": replaceOldest])
+        let urlSession = URLSession(configuration: .ephemeral, delegate: TelefamAppleSecurity.shared, delegateQueue: nil)
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+            if code == 409 { return .maxPinsReached }
+            if code == 429 { return .rateLimited }
+            guard (200...299).contains(code),
+                  let dto = try? JSONDecoder().decode(ApplePinMessagesResponseDto.self, from: data) else { return .maskedError }
+            let mapped = mapPinnedSummaries(dto.pinnedMessages, userId: session.userId, peerUserId: peerUserId, conversationId: conversationId)
+            saveCachedPinnedMessages(mapped, userId: session.userId, conversationId: conversationId)
+            let pinSet = Set(mapped.map(\.messageId))
+            let updatedMsgs = readCachedMessages(userId: session.userId, conversationId: conversationId).map { m -> AppleChatMessage in
+                var copy = m; copy.isPinned = pinSet.contains(m.id); return copy
+            }
+            saveCachedMessages(updatedMsgs, userId: session.userId, conversationId: conversationId)
+            return .success(mapped)
+        } catch {
+            return (await TelefamAppleSecurity.shared.verifyServerReachability()) ? .maskedError : .noInternet
+        }
+    }
+
+    public func unpinMessage(
+        session: AppleSessionModel,
+        conversationId: String,
+        peerUserId: String,
+        messageId: String
+    ) async -> AppleProfileMutationOutcome<[ApplePinnedMessage]> {
+        guard await TelefamAppleSecurity.shared.verifyServerReachability() else { return .noInternet }
+        let base = await TelefamAppleSecurity.shared.apiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1/chats/\(conversationId)/messages/\(messageId)/pin") else { return .maskedError }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "DELETE"
+        req.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        let urlSession = URLSession(configuration: .ephemeral, delegate: TelefamAppleSecurity.shared, delegateQueue: nil)
+        do {
+            let (data, resp) = try await urlSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+            if code == 429 { return .rateLimited }
+            guard (200...299).contains(code),
+                  let dto = try? JSONDecoder().decode(ApplePinMessagesResponseDto.self, from: data) else { return .maskedError }
+            let mapped = mapPinnedSummaries(dto.pinnedMessages, userId: session.userId, peerUserId: peerUserId, conversationId: conversationId)
+            saveCachedPinnedMessages(mapped, userId: session.userId, conversationId: conversationId)
+            let pinSet = Set(mapped.map(\.messageId))
+            let updatedMsgs = readCachedMessages(userId: session.userId, conversationId: conversationId).map { m -> AppleChatMessage in
+                var copy = m; copy.isPinned = pinSet.contains(m.id); return copy
+            }
+            saveCachedMessages(updatedMsgs, userId: session.userId, conversationId: conversationId)
+            return .success(mapped)
+        } catch {
+            return (await TelefamAppleSecurity.shared.verifyServerReachability()) ? .maskedError : .noInternet
+        }
+    }
+
+    public func deleteMessage(
+        session: AppleSessionModel,
+        conversationId: String,
+        messageId: String,
+        scope: String
+    ) async -> AppleProfileMutationOutcome<AppleDeleteMessageResponseDto> {
+        let cleanScope = scope == "everyone" ? "everyone" : "me"
+        let base = await TelefamAppleSecurity.shared.apiBaseUrl.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(base)/v1/chats/\(conversationId)/messages/\(messageId)?scope=\(cleanScope)") else { return .maskedError }
+        var req = URLRequest(url: url, timeoutInterval: 12)
+        req.httpMethod = "DELETE"
+        req.setValue("Bearer \(session.accessToken)", forHTTPHeaderField: "Authorization")
+        let urlSession = URLSession(configuration: .ephemeral, delegate: TelefamAppleSecurity.shared, delegateQueue: nil)
+        do {
+            guard await TelefamAppleSecurity.shared.verifyServerReachability() else { return .noInternet }
+            let (data, resp) = try await urlSession.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 500
+            if code == 429 { return .rateLimited }
+            if code == 403 { return .forbidden }
+            guard (200...299).contains(code),
+                  let dto = try? JSONDecoder().decode(AppleDeleteMessageResponseDto.self, from: data) else { return .maskedError }
+            removeMessageLocally(userId: session.userId, conversationId: conversationId, messageId: messageId)
+            return .success(dto)
+        } catch {
+            return (await TelefamAppleSecurity.shared.verifyServerReachability()) ? .maskedError : .noInternet
+        }
+    }
+
+    public func removeMessageLocally(userId: String, conversationId: String, messageId: String) {
+        let remaining = readCachedMessages(userId: userId, conversationId: conversationId)
+            .filter { $0.id != messageId }
+            .map { m -> AppleChatMessage in
+                if m.replyToMessageId == messageId {
+                    var copy = m; copy.replyToMessageId = nil; return copy
+                }
+                return m
+            }
+        saveCachedMessages(remaining, userId: userId, conversationId: conversationId)
+        let pins = readCachedPinnedMessages(userId: userId, conversationId: conversationId).filter { $0.messageId != messageId }
+        saveCachedPinnedMessages(pins, userId: userId, conversationId: conversationId)
+    }
+
+    public func forwardMessage(
+        session: AppleSessionModel,
+        targetConversationId: String,
+        targetPeerUserId: String,
+        source: AppleChatMessage,
+        forwardedFromName: String
+    ) async -> AppleChatMessage? {
+        guard !source.viewOnce else { return nil }
+        let sticker = source.stickerId != nil ? AppleStickerItem(
+            id: source.stickerId ?? "",
+            title: source.stickerTitle ?? "",
+            kind: source.envelopeType,
+            url: source.mediaUrl ?? "",
+            previewUrl: nil,
+            mimeType: source.mediaMime ?? "image/webp",
+            localFilePath: source.localMediaPath
+        ) : nil
+        let audioUrl = source.localMediaPath.map { URL(fileURLWithPath: $0) }
+        return await enqueueAndSendMessage(
+            session: session,
+            conversationId: targetConversationId,
+            peerUserId: targetPeerUserId,
+            envelopeType: source.envelopeType,
+            plaintext: source.plaintext,
+            sticker: sticker,
+            localAudioUrl: source.envelopeType == "VOICE" ? audioUrl : nil,
+            durationMs: source.durationMs,
+            waveform: source.waveform,
+            viewOnce: false,
+            replyToMessageId: nil,
+            forwardedFromName: forwardedFromName
+        )
     }
 
     public func markRead(session: AppleSessionModel, conversationId: String, upToSeq: Int64) async {

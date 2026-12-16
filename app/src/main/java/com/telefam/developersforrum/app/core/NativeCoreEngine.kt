@@ -249,21 +249,26 @@ object NativeCoreEngine {
         return sb.toString().trimEnd()
     }
 
-    fun sanitizeEmojiReaction(rawEmoji: String): String {
-        if (nativeLoaded) {
-            return nativeSanitizeEmojiReaction(rawEmoji)
+    fun sanitizeEmojiReaction(rawEmoji: String?): String? {
+        if (rawEmoji.isNullOrBlank()) return null
+        val cleaned = if (nativeLoaded) {
+            nativeSanitizeEmojiReaction(rawEmoji)
+        } else {
+            val sb = StringBuilder(16)
+            for (ch in rawEmoji) {
+                val code = ch.code
+                if (code < 0x20 || code == 0x7F || ch == ' ' || ch == '\t' || ch == '<' || ch == '>') continue
+                if (sb.length + 1 <= 16) sb.append(ch) else break
+            }
+            sb.toString()
         }
-        val sb = StringBuilder(16)
-        for (ch in rawEmoji) {
-            val code = ch.code
-            if (code < 0x20 || code == 0x7F || ch == ' ' || ch == '\t' || ch == '<' || ch == '>') continue
-            if (sb.length + 1 <= 16) sb.append(ch) else break
-        }
-        return sb.toString()
+        return cleaned.takeIf { it.isNotBlank() }
     }
 
-    fun sanitizeForwardLabel(rawName: String): String =
-        sanitizeProfileText(rawName, maxLen = 64, allowEmpty = true).orEmpty()
+    fun sanitizeForwardLabel(rawName: String?): String? {
+        if (rawName.isNullOrBlank()) return null
+        return sanitizeProfileText(rawName, maxLen = 64, allowEmpty = false)
+    }
 
     fun quantizeWaveform(samples: IntArray, bucketCount: Int = 24): List<Int> {
         if (bucketCount <= 0) return emptyList()

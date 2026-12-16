@@ -304,4 +304,191 @@ class ChatAndE2eeTests {
             assertEquals("client_ws_msg_001", frame.message?.clientMessageId)
         }
     }
+
+    @Test
+    fun `message interactions enforce ownership, 3-pin cap, delete-for-me isolation, unread decrement on unsend, and realtime events`() = testApplication {
+        val repo = InMemoryRlsRepository(SecurityPrimitives(testConfig.tokenPepper))
+        application { telefamBackendModule(testConfig, repo, ChatVerifier()) }
+        val wsClient = createClient { install(io.ktor.client.plugins.websocket.WebSockets) }
+
+        val kp = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }.generateKeyPair()
+        val pubB64 = Base64.getEncoder().encodeToString(kp.public.encoded)
+        suspend fun authUser(tok: String, devId: String): AuthSessionResponse {
+            val payload = Json.encodeToString(OtpVerifyRequest(tok, "KE", devId, "ANDROID", "att-ok", pubB64))
+            val (ts, nonce, sig) = signPop("POST", "/v1/auth/otp/verify", payload, kp)
+            val res = client.post("/v1/auth/otp/verify") {
+                header("X-Telefam-Timestamp", ts)
+                header("X-Telefam-Nonce", nonce)
+                header("X-Telefam-Signature", sig)
+                setBody(payload)
+            }
+            assertEquals(HttpStatusCode.OK, res.status)
+            return Json.decodeFromString(res.bodyAsText())
+        }
+
+        val alice = authUser("tok-alice", "dev-int-a")
+        val bob = authUser("tok-bob", "dev-int-b")
+        val conv = Json.decodeFromString<OpenDirectChatResponse>(
+            client.post("/v1/chats/direct/${bob.user.id}") { bearerAuth(alice.accessToken) }.bodyAsText()
+        )
+
+        suspend fun sendMsg(sender: AuthSessionResponse, clientId: String, replyTo: String? = null, forward: String? = null): ChatMessageDto {
+            val res = client.post("/v1/chats/${conv.conversationId}/messages") {
+                bearerAuth(sender.accessToken)
+                setBody(
+                    Json.encodeToString(
+                        SendMessageRequest(
+                            clientMessageId = clientId,
+                            senderDeviceId = "dev-int",
+                            envelopeType = "TEXT",
+                            ciphertextB64 = "Y2lwaGVy",
+                            replyToMessageId = replyTo,
+                            forwardedFromName = forward
+                        )
+                    )
+                )
+            }
+            assertEquals(HttpStatusCode.OK, res.status)
+            return Json.decodeFromString(res.bodyAsText())
+        }
+
+        val m1 = sendMsg(alice, "client_int_msg_1", forward = "<Jane> Doe\u200B")
+        assertEquals("Jane Doe", m1.forwardedFromName)
+        val m2 = sendMsg(alice, "client_int_msg_2", replyTo = m1.id)
+        assertEquals(m1.id, m2.replyToMessageId)
+        val m3 = sendMsg(alice, "client_int_msg_3")
+        val m4 = sendMsg(alice, "client_int_msg_4")
+
+        // Verify Bob currently has 4 unread messages
+        val bobChatsBefore = Json.decodeFromString<ChatsPageResponse>(
+            client.get("/v1/chats") { bearerAuth(bob.accessToken) }.bodyAsText()
+        )
+        assertEquals(4, bobChatsBefore.items.first().unreadCount)
+        assertEquals(4, bobChatsBefore.totalUnreadCount)
+
+        // Reactions: invalid string rejected (400), emoji accepted & toggled
+        val badReact = client.put("/v1/chats/${conv.conversationId}/messages/${m1.id}/reaction") {
+            bearerAuth(bob.accessToken)
+            setBody(Json.encodeToString(ReactMessageRequest("<script>")))
+        }
+        assertEquals(HttpStatusCode.BadRequest, badReact.status)
+
+        val reactRes = Json.decodeFromString<ReactMessageResponse>(
+            client.put("/v1/chats/${conv.conversationId}/messages/${m1.id}/reaction") {
+                bearerAuth(bob.accessToken)
+                setBody(Json.encodeToString(ReactMessageRequest("🔥")))
+            }.bodyAsText()
+        )
+        assertEquals(1, reactRes.reactions.size)
+        assertEquals("🔥", reactRes.reactions.first().emoji)
+
+        // Toggle same reaction off
+        val reactOff = Json.decodeFromString<ReactMessageResponse>(
+            client.put("/v1/chats/${conv.conversationId}/messages/${m1.id}/reaction") {
+                bearerAuth(bob.accessToken)
+                setBody(Json.encodeToString(ReactMessageRequest("🔥")))
+            }.bodyAsText()
+        )
+        assertEquals(0, reactOff.reactions.size)
+
+        // Edit: Bob cannot edit Alice's message (403); Alice can edit her own message -> editedAtEpochMs populated
+        val peerEdit = client.patch("/v1/chats/${conv.conversationId}/messages/${m1.id}") {
+            bearerAuth(bob.accessToken)
+            setBody(Json.encodeToString(EditMessageRequest("aGFja2Vk", 3)))
+        }
+        assertEquals(HttpStatusCode.Forbidden, peerEdit.status)
+
+        val editedM1 = Json.decodeFromString<ChatMessageDto>(
+            client.patch("/v1/chats/${conv.conversationId}/messages/${m1.id}") {
+                bearerAuth(alice.accessToken)
+                setBody(Json.encodeToString(EditMessageRequest("ZWRpdGVk", 3)))
+            }.bodyAsText()
+        )
+        assertNotNull(editedM1.editedAtEpochMs)
+        assertEquals("ZWRpdGVk", editedM1.ciphertextB64)
+
+        // Pinning: max 3 pins -> 4th returns 409 PIN_LIMIT_REACHED -> replaceOldest swaps out m1
+        for (mid in listOf(m1.id, m2.id, m3.id)) {
+            assertEquals(
+                HttpStatusCode.OK,
+                client.post("/v1/chats/${conv.conversationId}/messages/$mid/pin") {
+                    bearerAuth(alice.accessToken)
+                    setBody(Json.encodeToString(PinMessageRequest(replaceOldest = false)))
+                }.status
+            )
+        }
+        val pin4Conflict = client.post("/v1/chats/${conv.conversationId}/messages/${m4.id}/pin") {
+            bearerAuth(alice.accessToken)
+            setBody(Json.encodeToString(PinMessageRequest(replaceOldest = false)))
+        }
+        assertEquals(HttpStatusCode.Conflict, pin4Conflict.status)
+        assertEquals("PIN_LIMIT_REACHED", Json.decodeFromString<ApiErrorResponse>(pin4Conflict.bodyAsText()).actionCode)
+
+        val pin4Replaced = Json.decodeFromString<PinMessagesResponse>(
+            client.post("/v1/chats/${conv.conversationId}/messages/${m4.id}/pin") {
+                bearerAuth(alice.accessToken)
+                setBody(Json.encodeToString(PinMessageRequest(replaceOldest = true)))
+            }.bodyAsText()
+        )
+        assertEquals(listOf(m2.id, m3.id, m4.id), pin4Replaced.pinnedMessages.map { it.messageId })
+
+        val unpinned = Json.decodeFromString<PinMessagesResponse>(
+            client.delete("/v1/chats/${conv.conversationId}/messages/${m2.id}/pin") {
+                bearerAuth(bob.accessToken)
+            }.bodyAsText()
+        )
+        assertEquals(listOf(m3.id, m4.id), unpinned.pinnedMessages.map { it.messageId })
+
+        // Delete for me: Bob deletes m2 for himself -> hidden for Bob, still visible for Alice
+        val delForMe = Json.decodeFromString<DeleteMessageResponse>(
+            client.delete("/v1/chats/${conv.conversationId}/messages/${m2.id}?scope=me") {
+                bearerAuth(bob.accessToken)
+            }.bodyAsText()
+        )
+        assertEquals("me", delForMe.scope)
+        assertEquals(3, delForMe.unreadCount)
+
+        val bobMsgs = Json.decodeFromString<ChatMessagesPageResponse>(
+            client.get("/v1/chats/${conv.conversationId}/messages") { bearerAuth(bob.accessToken) }.bodyAsText()
+        )
+        assertFalse(bobMsgs.items.any { it.id == m2.id })
+        val aliceMsgs = Json.decodeFromString<ChatMessagesPageResponse>(
+            client.get("/v1/chats/${conv.conversationId}/messages") { bearerAuth(alice.accessToken) }.bodyAsText()
+        )
+        assertTrue(aliceMsgs.items.any { it.id == m2.id })
+
+        // Unsend for everyone: Bob cannot unsend Alice's message; Alice unsends m4 -> Bob gets WS MESSAGE_UNSENT + unread decrements!
+        assertEquals(
+            HttpStatusCode.Forbidden,
+            client.delete("/v1/chats/${conv.conversationId}/messages/${m4.id}?scope=everyone") {
+                bearerAuth(bob.accessToken)
+            }.status
+        )
+
+        wsClient.webSocket(
+            urlString = "/v1/ws/chat",
+            request = { header(HttpHeaders.Authorization, "Bearer ${bob.accessToken}") }
+        ) {
+            assertTrue((incoming.receive() as Frame.Text).readText().contains("WS_CONNECTED"))
+
+            val unsentRes = Json.decodeFromString<DeleteMessageResponse>(
+                client.delete("/v1/chats/${conv.conversationId}/messages/${m4.id}?scope=everyone") {
+                    bearerAuth(alice.accessToken)
+                }.bodyAsText()
+            )
+            assertEquals("everyone", unsentRes.scope)
+
+            val wsFrame = Json.decodeFromString<ChatWsServerFrame>((incoming.receive() as Frame.Text).readText())
+            assertEquals("MESSAGE_UNSENT", wsFrame.type)
+            assertEquals(m4.id, wsFrame.messageId)
+            assertEquals(2, wsFrame.unreadCount)
+            assertEquals(2, wsFrame.totalUnreadCount)
+            assertFalse(wsFrame.pinnedMessages.orEmpty().any { it.messageId == m4.id })
+        }
+
+        val bobChatsAfterUnsend = Json.decodeFromString<ChatsPageResponse>(
+            client.get("/v1/chats") { bearerAuth(bob.accessToken) }.bodyAsText()
+        )
+        assertEquals(2, bobChatsAfterUnsend.totalUnreadCount)
+    }
 }

@@ -12,11 +12,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,9 +39,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -47,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.ImageLoader
 import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
@@ -59,6 +64,7 @@ import com.telefam.developersforrum.app.data.local.ChatMessageSyncState
 import com.telefam.developersforrum.app.ui.components.TelefamChatDoodleBackground
 import com.telefam.developersforrum.app.ui.theme.TelefamTheme
 import com.telefam.developersforrum.app.ui.viewmodel.ChatUiState
+import com.telefam.developersforrum.app.ui.viewmodel.MessageTranslationUiState
 import com.telefam.developersforrum.app.ui.viewmodel.TelefamBannerError
 import com.telefam.developersforrum.app.ui.viewmodel.TelefamChatController
 import com.telefam.developersforrum.app.ui.viewmodel.TelefamViewModel
@@ -83,6 +89,8 @@ fun TelefamConversationScreen(
 ) {
     val conv = chatState.activeConversation ?: return
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val gifLoader = rememberTelefamGifImageLoader()
     val purple = TelefamTheme.extendedColors.chatPurple
     val snackbarHostState = remember { SnackbarHostState() }
@@ -101,11 +109,16 @@ fun TelefamConversationScreen(
 
     BackHandler {
         when {
+            chatState.selectedMessageForMenu != null -> controller.dismissMessageMenu()
+            chatState.forwardSourceMessage != null -> controller.dismissForwardSheet()
+            chatState.pendingPinReplaceMessageId != null -> controller.dismissPinReplacePrompt()
             chatState.showStickerDrawer -> controller.toggleStickerDrawer()
             chatState.showSharedMediaSheet -> controller.dismissSharedMediaSheet()
             chatState.showSafetyNumberSheet -> controller.dismissSafetyNumberSheet()
             chatState.showDisappearingDialog -> controller.dismissDisappearingDialog()
             chatState.showE2eeBackupSheet -> controller.dismissE2eeBackupSheet()
+            chatState.editingMessage != null -> controller.cancelEdit()
+            chatState.replyTarget != null -> controller.clearReply()
             else -> controller.closeConversation()
         }
     }
@@ -235,6 +248,26 @@ fun TelefamConversationScreen(
     LaunchedEffect(shouldLoadOlder) {
         if (shouldLoadOlder) controller.loadOlderMessages()
     }
+    LaunchedEffect(chatState.highlightedMessageId) {
+        val targetId = chatState.highlightedMessageId ?: return@LaunchedEffect
+        val idx = chatState.messages.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            listState.animateScrollToItem(idx)
+        }
+    }
+    LaunchedEffect(chatState.chatActionNotice) {
+        val notice = chatState.chatActionNotice ?: return@LaunchedEffect
+        val msgRes = when (notice) {
+            "FORWARDED" -> R.string.chats_forwarded
+            "QUEUED", "NO_INTERNET" -> R.string.error_no_internet
+            "TRANSLATE_SAME" -> R.string.chats_translate_same_language
+            "TRANSLATE_OFFLINE" -> R.string.chats_translate_unavailable_offline
+            "TRANSLATE_UNSUPPORTED" -> R.string.chats_translate_unsupported
+            else -> R.string.error_generic
+        }
+        controller.consumeChatActionNotice()
+        snackbarHostState.showSnackbar(context.getString(msgRes))
+    }
 
     Box(
         modifier = modifier
@@ -249,45 +282,56 @@ fun TelefamConversationScreen(
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(snackbarHostState) },
             topBar = {
-                FloatingConversationHeader(
-                    conv = conv,
-                    peerIsTyping = chatState.peerIsTyping,
-                    showOverflowMenu = showOverflowMenu,
-                    onToggleMenu = { showOverflowMenu = it },
-                    onBack = controller::closeConversation,
-                    onCall = { viewModel.openComingSoon(context.getString(R.string.chats_call)) },
-                    onSharedMedia = {
-                        showOverflowMenu = false
-                        controller.openSharedMediaSheet()
-                    },
-                    onToggleMute = {
-                        showOverflowMenu = false
-                        controller.toggleMuteActiveChat()
-                    },
-                    onDisappearing = {
-                        showOverflowMenu = false
-                        controller.openDisappearingDialog()
-                    },
-                    onVerifyE2ee = {
-                        showOverflowMenu = false
-                        controller.openSafetyNumberSheet()
-                    },
-                    onKeyBackup = {
-                        showOverflowMenu = false
-                        controller.openE2eeBackupSheet()
-                    },
-                    onToggleBlock = {
-                        showOverflowMenu = false
-                        controller.toggleBlockActivePeer()
-                    },
-                    onReport = {
-                        showOverflowMenu = false
-                        val peerId = conv.peerUserId
-                        controller.closeConversation()
-                        viewModel.openUserProfile(peerId)
-                        viewModel.openReportModal()
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    FloatingConversationHeader(
+                        conv = conv,
+                        peerIsTyping = chatState.peerIsTyping,
+                        showOverflowMenu = showOverflowMenu,
+                        onToggleMenu = { showOverflowMenu = it },
+                        onBack = controller::closeConversation,
+                        onCall = { viewModel.openComingSoon(context.getString(R.string.chats_call)) },
+                        onSharedMedia = {
+                            showOverflowMenu = false
+                            controller.openSharedMediaSheet()
+                        },
+                        onToggleMute = {
+                            showOverflowMenu = false
+                            controller.toggleMuteActiveChat()
+                        },
+                        onDisappearing = {
+                            showOverflowMenu = false
+                            controller.openDisappearingDialog()
+                        },
+                        onVerifyE2ee = {
+                            showOverflowMenu = false
+                            controller.openSafetyNumberSheet()
+                        },
+                        onKeyBackup = {
+                            showOverflowMenu = false
+                            controller.openE2eeBackupSheet()
+                        },
+                        onToggleBlock = {
+                            showOverflowMenu = false
+                            controller.toggleBlockActivePeer()
+                        },
+                        onReport = {
+                            showOverflowMenu = false
+                            val peerId = conv.peerUserId
+                            controller.closeConversation()
+                            viewModel.openUserProfile(peerId)
+                            viewModel.openReportModal()
+                        }
+                    )
+                    if (chatState.pinnedMessages.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        PinnedMessagesBanner(
+                            pins = chatState.pinnedMessages,
+                            activeIndex = chatState.activePinIndex,
+                            onCycleAndJump = controller::cyclePinnedBanner,
+                            onUnpin = controller::unpinMessage
+                        )
                     }
-                )
+                }
             },
             bottomBar = {
                 Column(
@@ -333,43 +377,55 @@ fun TelefamConversationScreen(
                                 }
                             }
                         }
-                    } else if (chatState.voiceDraft != null) {
-                        VoiceDraftComposerCapsule(
-                            durationMs = chatState.voiceDraft.durationMs,
-                            waveform = chatState.voiceDraft.waveform,
-                            viewOnce = chatState.voiceDraft.viewOnce,
-                            isPlaying = chatState.playingMessageId == "__DRAFT__" && chatState.isPlayingAudio,
-                            onTogglePlay = controller::toggleDraftPlayback,
-                            onToggleViewOnce = controller::toggleVoiceDraftViewOnce,
-                            onDiscard = controller::discardVoiceDraft,
-                            onSend = controller::sendVoiceDraft
-                        )
-                    } else if (isRecording) {
-                        RecordingActiveCapsule(
-                            elapsedMs = recordElapsedMs,
-                            cancelled = recordCancelled
-                        )
                     } else {
-                        StandardCapsuleComposer(
-                            text = chatState.composerText,
-                            showStickerDrawer = chatState.showStickerDrawer,
-                            onTextChange = controller::updateComposerText,
-                            onToggleGifDrawer = controller::toggleStickerDrawer,
-                            onGiftClick = { viewModel.openComingSoon(context.getString(R.string.chats_gift)) },
-                            onAttachClick = { viewModel.openComingSoon(context.getString(R.string.chats_attachment)) },
-                            onSendText = controller::sendComposerText,
-                            onStartVoiceRecord = { startVoiceCapture() },
-                            onVoiceDragX = { dx ->
-                                recordDragX += dx
-                                recordCancelled = recordDragX < -120f
-                            },
-                            onFinishVoiceRecord = { finishVoiceCapture(recordCancelled) },
-                            onTapMicHint = {
-                                if (!hasMicPermission) {
-                                    micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                                }
+                        ComposerReplyOrEditBar(
+                            replyTarget = chatState.replyTarget,
+                            editingMessage = chatState.editingMessage,
+                            peerName = conv.visibleName,
+                            currentUserId = currentUserId,
+                            onDismiss = {
+                                if (chatState.editingMessage != null) controller.cancelEdit()
+                                else controller.clearReply()
                             }
                         )
+                        if (chatState.voiceDraft != null) {
+                            VoiceDraftComposerCapsule(
+                                durationMs = chatState.voiceDraft.durationMs,
+                                waveform = chatState.voiceDraft.waveform,
+                                viewOnce = chatState.voiceDraft.viewOnce,
+                                isPlaying = chatState.playingMessageId == "__DRAFT__" && chatState.isPlayingAudio,
+                                onTogglePlay = controller::toggleDraftPlayback,
+                                onToggleViewOnce = controller::toggleVoiceDraftViewOnce,
+                                onDiscard = controller::discardVoiceDraft,
+                                onSend = controller::sendVoiceDraft
+                            )
+                        } else if (isRecording) {
+                            RecordingActiveCapsule(
+                                elapsedMs = recordElapsedMs,
+                                cancelled = recordCancelled
+                            )
+                        } else {
+                            StandardCapsuleComposer(
+                                text = chatState.composerText,
+                                showStickerDrawer = chatState.showStickerDrawer,
+                                onTextChange = controller::updateComposerText,
+                                onToggleGifDrawer = controller::toggleStickerDrawer,
+                                onGiftClick = { viewModel.openComingSoon(context.getString(R.string.chats_gift)) },
+                                onAttachClick = { viewModel.openComingSoon(context.getString(R.string.chats_attachment)) },
+                                onSendText = controller::sendComposerText,
+                                onStartVoiceRecord = { startVoiceCapture() },
+                                onVoiceDragX = { dx ->
+                                    recordDragX += dx
+                                    recordCancelled = recordDragX < -120f
+                                },
+                                onFinishVoiceRecord = { finishVoiceCapture(recordCancelled) },
+                                onTapMicHint = {
+                                    if (!hasMicPermission) {
+                                        micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -399,9 +455,14 @@ fun TelefamConversationScreen(
                         )
                     }
                     else -> {
+                        val messageLookup = remember(chatState.messages) {
+                            chatState.messages.associateBy { it.id }
+                        }
                         LazyColumn(
                             state = listState,
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("conversation_messages_list"),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
@@ -416,22 +477,43 @@ fun TelefamConversationScreen(
                                 items = chatState.messages,
                                 key = { it.id }
                             ) { msg ->
-                                MessageBubbleRow(
-                                    msg = msg,
-                                    isMine = msg.senderId == currentUserId,
-                                    isPlaying = chatState.playingMessageId == msg.id && chatState.isPlayingAudio,
-                                    gifLoader = gifLoader,
-                                    onPlayVoice = {
-                                        controller.toggleVoiceMessagePlayback(msg) { err ->
-                                            val errText = when (err) {
-                                                TelefamBannerError.NO_INTERNET -> context.getString(R.string.error_no_internet)
-                                                TelefamBannerError.RATE_LIMITED -> context.getString(R.string.error_rate_limited)
-                                                else -> context.getString(R.string.error_generic)
+                                val isMine = msg.senderId == currentUserId
+                                val isVaporizing = msg.id in chatState.vaporizingMessageIds
+                                val isHighlighted = msg.id == chatState.highlightedMessageId
+                                val replyOriginal = msg.replyToMessageId?.let { messageLookup[it] }
+                                val translationUi = chatState.translationsByMessageId[msg.id]
+
+                                VaporizeMessageWrapper(
+                                    messageId = msg.id,
+                                    isVaporizing = isVaporizing,
+                                    isMine = isMine
+                                ) {
+                                    MessageBubbleRow(
+                                        msg = msg,
+                                        isMine = isMine,
+                                        currentUserId = currentUserId,
+                                        peerName = conv.visibleName,
+                                        isPlaying = chatState.playingMessageId == msg.id && chatState.isPlayingAudio,
+                                        isHighlighted = isHighlighted,
+                                        replyOriginal = replyOriginal,
+                                        translationState = translationUi,
+                                        gifLoader = gifLoader,
+                                        onLongPress = { controller.openMessageMenu(msg) },
+                                        onClickReplyRef = controller::jumpToMessage,
+                                        onClickReaction = { emoji -> controller.reactToMessage(msg.id, emoji) },
+                                        onToggleOriginalTranslation = { controller.toggleShowOriginalTranslation(msg.id) },
+                                        onPlayVoice = {
+                                            controller.toggleVoiceMessagePlayback(msg) { err ->
+                                                val errText = when (err) {
+                                                    TelefamBannerError.NO_INTERNET -> context.getString(R.string.error_no_internet)
+                                                    TelefamBannerError.RATE_LIMITED -> context.getString(R.string.error_rate_limited)
+                                                    else -> context.getString(R.string.error_generic)
+                                                }
+                                                coroutineScope.launch { snackbarHostState.showSnackbar(errText) }
                                             }
-                                            coroutineScope.launch { snackbarHostState.showSnackbar(errText) }
                                         }
-                                    }
-                                )
+                                    )
+                                }
                             }
                         }
                     }
@@ -440,6 +522,62 @@ fun TelefamConversationScreen(
         }
     }
 
+    chatState.selectedMessageForMenu?.let { selected ->
+        TelefamMessageActionOverlay(
+            message = selected,
+            isMine = selected.senderId == currentUserId,
+            currentUserId = currentUserId,
+            showExtendedEmojis = chatState.showExtendedEmojiPicker,
+            showDeleteSubmenu = chatState.showDeleteScopeSubmenu,
+            translationState = chatState.translationsByMessageId[selected.id],
+            onDismiss = controller::dismissMessageMenu,
+            onReact = { emoji -> controller.reactToMessage(selected.id, emoji) },
+            onToggleExtendedEmojis = controller::toggleExtendedEmojiPicker,
+            onReply = { controller.startReply(selected) },
+            onCopy = {
+                clipboardManager.setText(AnnotatedString(selected.plaintext))
+                controller.dismissMessageMenu()
+                coroutineScope.launch {
+                    snackbarHostState.showSnackbar(context.getString(R.string.chats_copied))
+                }
+            },
+            onForward = {
+                if (uiState.cachedContacts.isEmpty()) {
+                    viewModel.loadContacts(force = false, isPullToRefresh = false)
+                }
+                controller.openForwardSheet(selected)
+            },
+            onTogglePin = {
+                if (selected.isPinned) controller.unpinMessage(selected.id)
+                else controller.requestPin(selected.id)
+            },
+            onEdit = { controller.startEdit(selected) },
+            onTranslate = { controller.translateMessage(selected) },
+            onToggleOriginalTranslation = {
+                controller.dismissMessageMenu()
+                controller.toggleShowOriginalTranslation(selected.id)
+            },
+            onOpenDeleteSubmenu = controller::openDeleteScopeMenu,
+            onDeleteForMe = { controller.deleteForMe(selected.id) },
+            onUnsendForEveryone = { controller.unsendForEveryone(selected.id) }
+        )
+    }
+    if (chatState.pendingPinReplaceMessageId != null) {
+        TelefamReplacePinDialog(
+            onConfirmReplace = controller::confirmReplaceOldestPin,
+            onDismiss = controller::dismissPinReplacePrompt
+        )
+    }
+    if (chatState.forwardSourceMessage != null) {
+        val myName = uiState.session?.displayName ?: "Telefam"
+        TelefamForwardMessageSheet(
+            conversations = chatState.conversations,
+            contacts = uiState.cachedContacts,
+            onSelectConversation = { target -> controller.forwardToConversation(target, myName) },
+            onSelectContact = { contact -> controller.forwardToContact(contact.id, myName) },
+            onDismiss = controller::dismissForwardSheet
+        )
+    }
     if (chatState.showSafetyNumberSheet) {
         TelefamSafetyNumberDialog(
             peerName = conv.visibleName,
@@ -756,12 +894,22 @@ private fun EmptyGreetingStickerCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun MessageBubbleRow(
     msg: ChatMessageItem,
     isMine: Boolean,
+    currentUserId: String,
+    peerName: String,
     isPlaying: Boolean,
+    isHighlighted: Boolean,
+    replyOriginal: ChatMessageItem?,
+    translationState: MessageTranslationUiState?,
     gifLoader: ImageLoader,
+    onLongPress: () -> Unit,
+    onClickReplyRef: (String) -> Unit,
+    onClickReaction: (String) -> Unit,
+    onToggleOriginalTranslation: () -> Unit,
     onPlayVoice: () -> Unit
 ) {
     val context = LocalContext.current
@@ -772,88 +920,282 @@ private fun MessageBubbleRow(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
     ) {
-        if (isMediaSticker) {
-            val modelData: Any? = remember(msg.localMediaPath, msg.mediaUrl) {
-                val f = msg.localMediaPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
-                f ?: msg.mediaUrl
-            }
-            Column(horizontalAlignment = if (isMine) Alignment.End else Alignment.Start) {
-                if (modelData != null) {
-                    SubcomposeAsyncImage(
-                        model = ImageRequest.Builder(context).data(modelData).build(),
-                        imageLoader = gifLoader,
-                        contentDescription = msg.stickerTitle ?: msg.envelopeType,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.size(144.dp)
-                    )
+        Column(
+            horizontalAlignment = if (isMine) Alignment.End else Alignment.Start
+        ) {
+            if (isMediaSticker) {
+                val modelData: Any? = remember(msg.localMediaPath, msg.mediaUrl) {
+                    val f = msg.localMediaPath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+                    f ?: msg.mediaUrl
                 }
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                Column(
+                    horizontalAlignment = if (isMine) Alignment.End else Alignment.Start,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .then(if (isHighlighted) Modifier.border(1.5.dp, purple, RoundedCornerShape(14.dp)) else Modifier)
+                        .combinedClickable(onClick = {}, onLongClick = onLongPress)
+                        .testTag("msg_bubble_${msg.id}")
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatChatTimestamp(msg.createdAtEpochMs),
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                            color = TelefamTheme.extendedColors.mutedText
+                    if (msg.forwardedFromName != null) {
+                        ForwardedLabelChip(
+                            forwardedFromName = msg.forwardedFromName,
+                            textColor = purple,
+                            modifier = Modifier.padding(bottom = 2.dp)
                         )
-                        if (isMine) {
-                            Spacer(modifier = Modifier.width(3.dp))
-                            SyncTickIcon(msg.syncState, tint = purple)
+                    }
+                    if (modelData != null) {
+                        SubcomposeAsyncImage(
+                            model = ImageRequest.Builder(context).data(modelData).build(),
+                            imageLoader = gifLoader,
+                            contentDescription = msg.stickerTitle ?: msg.envelopeType,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.size(144.dp)
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (msg.isPinned) {
+                                Icon(Lucide.Pin, contentDescription = null, tint = purple, modifier = Modifier.size(10.dp))
+                                Spacer(modifier = Modifier.width(3.dp))
+                            }
+                            Text(
+                                text = formatChatTimestamp(msg.createdAtEpochMs),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = TelefamTheme.extendedColors.mutedText
+                            )
+                            if (isMine) {
+                                Spacer(modifier = Modifier.width(3.dp))
+                                SyncTickIcon(msg.syncState, tint = purple)
+                            }
+                        }
+                    }
+                }
+            } else {
+                val bubbleShape = RoundedCornerShape(
+                    topStart = 18.dp,
+                    topEnd = 18.dp,
+                    bottomStart = if (isMine) 18.dp else 5.dp,
+                    bottomEnd = if (isMine) 5.dp else 18.dp
+                )
+                val bubbleColor = if (isMine) purple else TelefamTheme.extendedColors.chatBubbleReceived
+                val textColor = if (isMine) Color.White else MaterialTheme.colorScheme.onSurface
+                val metaColor = if (isMine) Color.White.copy(alpha = 0.78f) else TelefamTheme.extendedColors.mutedText
+
+                Surface(
+                    shape = bubbleShape,
+                    color = bubbleColor,
+                    border = if (isHighlighted) BorderStroke(1.8.dp, if (isMine) Color.White else purple) else null,
+                    shadowElevation = 1.dp,
+                    modifier = Modifier
+                        .widthIn(min = 84.dp, max = 296.dp)
+                        .clip(bubbleShape)
+                        .combinedClickable(
+                            onClick = {
+                                if (msg.envelopeType == "VOICE" && !msg.viewOnceConsumed && !(msg.viewOnce && isMine)) {
+                                    onPlayVoice()
+                                }
+                            },
+                            onLongClick = onLongPress
+                        )
+                        .testTag("msg_bubble_${msg.id}")
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        if (msg.forwardedFromName != null) {
+                            ForwardedLabelChip(
+                                forwardedFromName = msg.forwardedFromName,
+                                textColor = if (isMine) Color.White.copy(alpha = 0.85f) else purple,
+                                modifier = Modifier.padding(bottom = 3.dp)
+                            )
+                        }
+                        if (msg.replyToMessageId != null) {
+                            val replyAuthor = when {
+                                replyOriginal == null -> peerName
+                                replyOriginal.senderId == currentUserId -> stringResource(R.string.chats_reply_prefix)
+                                else -> peerName
+                            }
+                            val replySnippet = when {
+                                replyOriginal == null -> msg.replyToMessageId.take(8)
+                                replyOriginal.envelopeType == "VOICE" -> stringResource(R.string.chats_voice_sender_locked)
+                                replyOriginal.envelopeType != "TEXT" -> replyOriginal.stickerTitle ?: replyOriginal.envelopeType
+                                else -> replyOriginal.plaintext
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isMine) Color.White.copy(alpha = 0.16f) else purple.copy(alpha = 0.10f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 4.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = replyOriginal != null) {
+                                        replyOriginal?.let { onClickReplyRef(it.id) }
+                                    }
+                                    .testTag("msg_reply_quote_${msg.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(2.5.dp)
+                                            .height(24.dp)
+                                            .clip(RoundedCornerShape(2.dp))
+                                            .background(if (isMine) Color.White else purple)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = replyAuthor,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = if (isMine) Color.White else purple,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = replySnippet,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = textColor.copy(alpha = 0.85f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (msg.envelopeType == "VOICE") {
+                            VoiceMessageBubbleContent(
+                                msg = msg,
+                                isMine = isMine,
+                                isPlaying = isPlaying,
+                                fgColor = textColor,
+                                accent = if (isMine) Color.White else purple,
+                                onPlay = onPlayVoice,
+                                onLongPress = onLongPress
+                            )
+                        } else {
+                            val translatedBody = translationState?.translatedText
+                            val showingTranslation = translatedBody != null && !translationState.showOriginal
+                            val visibleBody = if (showingTranslation) translatedBody else msg.plaintext
+                            Text(
+                                text = visibleBody,
+                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
+                                color = textColor
+                            )
+                            if (translationState?.isLoading == true) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(top = 4.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(11.dp),
+                                        color = metaColor,
+                                        strokeWidth = 1.5.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text(
+                                        text = stringResource(R.string.chats_action_translate),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = metaColor
+                                    )
+                                }
+                            } else if (translationState?.translatedText != null) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .padding(top = 4.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable(onClick = onToggleOriginalTranslation)
+                                        .padding(horizontal = 4.dp, vertical = 2.dp)
+                                        .testTag("msg_translation_toggle_${msg.id}")
+                                ) {
+                                    Icon(Lucide.Languages, contentDescription = null, tint = metaColor, modifier = Modifier.size(12.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = stringResource(
+                                            if (translationState.showOriginal) R.string.chats_action_translate
+                                            else R.string.chats_translated_badge
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                                        color = metaColor
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Row(
+                            modifier = Modifier.align(Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (msg.isPinned) {
+                                Icon(Lucide.Pin, contentDescription = null, tint = metaColor, modifier = Modifier.size(10.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+                            if (msg.editedAtEpochMs != null) {
+                                Text(
+                                    text = stringResource(R.string.chats_edited),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    color = metaColor
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                            }
+                            Text(
+                                text = formatChatTimestamp(msg.createdAtEpochMs),
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                color = metaColor
+                            )
+                            if (isMine) {
+                                Spacer(modifier = Modifier.width(4.dp))
+                                SyncTickIcon(msg.syncState, tint = metaColor)
+                            }
                         }
                     }
                 }
             }
-        } else {
-            val bubbleShape = RoundedCornerShape(
-                topStart = 18.dp,
-                topEnd = 18.dp,
-                bottomStart = if (isMine) 18.dp else 5.dp,
-                bottomEnd = if (isMine) 5.dp else 18.dp
-            )
-            val bubbleColor = if (isMine) purple else TelefamTheme.extendedColors.chatBubbleReceived
-            val textColor = if (isMine) Color.White else MaterialTheme.colorScheme.onSurface
-            val metaColor = if (isMine) Color.White.copy(alpha = 0.78f) else TelefamTheme.extendedColors.mutedText
 
-            Surface(
-                shape = bubbleShape,
-                color = bubbleColor,
-                shadowElevation = 1.dp,
-                modifier = Modifier.widthIn(min = 84.dp, max = 296.dp)
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    if (msg.envelopeType == "VOICE") {
-                        VoiceMessageBubbleContent(
-                            msg = msg,
-                            isMine = isMine,
-                            isPlaying = isPlaying,
-                            fgColor = textColor,
-                            accent = if (isMine) Color.White else purple,
-                            onPlay = onPlayVoice
-                        )
-                    } else {
-                        Text(
-                            text = msg.plaintext,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 15.sp, lineHeight = 20.sp),
-                            color = textColor
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Row(
-                        modifier = Modifier.align(Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = formatChatTimestamp(msg.createdAtEpochMs),
-                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
-                            color = metaColor
-                        )
-                        if (isMine) {
-                            Spacer(modifier = Modifier.width(4.dp))
-                            SyncTickIcon(msg.syncState, tint = metaColor)
+            if (msg.reactions.isNotEmpty()) {
+                val grouped = remember(msg.reactions) {
+                    msg.reactions.groupBy { it.emoji }
+                }
+                TelefamWrapFlowRow(
+                    horizontalGap = 4.dp,
+                    verticalGap = 4.dp,
+                    modifier = Modifier.padding(top = 3.dp)
+                ) {
+                    grouped.forEach { (emoji, list) ->
+                        val iReacted = list.any { it.userId == currentUserId }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (iReacted) purple.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                            border = BorderStroke(
+                                0.8.dp,
+                                if (iReacted) purple else TelefamTheme.extendedColors.cardBorder
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onClickReaction(emoji) }
+                                .testTag("msg_reaction_chip_${msg.id}_$emoji")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Text(text = emoji, fontSize = 13.sp)
+                                if (list.size > 1) {
+                                    Text(
+                                        text = "${list.size}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 11.sp),
+                                        color = if (iReacted) purple else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -863,19 +1205,43 @@ private fun MessageBubbleRow(
 }
 
 @Composable
+private fun ForwardedLabelChip(
+    forwardedFromName: String,
+    textColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Lucide.Forward, contentDescription = null, tint = textColor, modifier = Modifier.size(11.dp))
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(
+            text = stringResource(R.string.chats_forwarded_from, forwardedFromName),
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun VoiceMessageBubbleContent(
     msg: ChatMessageItem,
     isMine: Boolean,
     isPlaying: Boolean,
     fgColor: Color,
     accent: Color,
-    onPlay: () -> Unit
+    onPlay: () -> Unit,
+    onLongPress: () -> Unit
 ) {
     val canPlay = !msg.viewOnceConsumed && !(msg.viewOnce && isMine)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
-            .clickable(enabled = canPlay, onClick = onPlay)
+            .combinedClickable(enabled = true, onClick = { if (canPlay) onPlay() }, onLongClick = onLongPress)
             .padding(vertical = 2.dp)
             .testTag("voice_bubble_${msg.id}")
     ) {

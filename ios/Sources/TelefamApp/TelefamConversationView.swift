@@ -3,6 +3,10 @@ import TelefamShared
 #if os(iOS)
 import UIKit
 import AVFoundation
+import NaturalLanguage
+#endif
+#if os(iOS) && canImport(Translation)
+import Translation
 #endif
 
 public struct TelefamConversationView: View {
@@ -15,6 +19,11 @@ public struct TelefamConversationView: View {
     public var onOpenProfile: (String) -> Void
 
     @State private var messages: [AppleChatMessage] = []
+    @State private var pinnedMessages: [ApplePinnedMessage] = []
+    @State private var activePinIndex: Int = 0
+    @State private var highlightedMessageId: String? = nil
+    @State private var scrollToMessageId: String? = nil
+
     @State private var composerText: String = ""
     @State private var peerIsTyping: Bool = false
     @State private var showStickerDrawer: Bool = false
@@ -23,6 +32,21 @@ public struct TelefamConversationView: View {
     @State private var stickers: [AppleStickerItem] = []
     @State private var greetingSticker: AppleStickerItem? = nil
     @State private var isScreenCaptured: Bool = false
+
+    @State private var replyTarget: AppleChatMessage? = nil
+    @State private var editingMessage: AppleChatMessage? = nil
+    @State private var selectedMenuMessage: AppleChatMessage? = nil
+    @State private var showExtendedEmojiSheet: Bool = false
+    @State private var showDeleteSubmenu: Bool = false
+    @State private var pendingReplacePinMessageId: String? = nil
+    @State private var forwardSourceMessage: AppleChatMessage? = nil
+    @State private var forwardChats: [AppleChatConversation] = []
+    @State private var forwardContacts: [AppleContactUser] = []
+    @State private var vaporizingMessageIds: Set<String> = []
+    @State private var actionToast: String? = nil
+
+    @State private var translationSourceText: String = ""
+    @State private var showTranslationSheet: Bool = false
 
     @State private var showSafetySheet: Bool = false
     @State private var safetyBlocks: [String] = []
@@ -66,24 +90,59 @@ public struct TelefamConversationView: View {
             VStack(spacing: 0) {
                 floatingTopBar
 
+                ApplePinnedMessagesBanner(
+                    pins: pinnedMessages,
+                    activeIndex: activePinIndex,
+                    onCycleAndJump: {
+                        guard !pinnedMessages.isEmpty else { return }
+                        let idx = min(activePinIndex, pinnedMessages.count - 1)
+                        let targetId = pinnedMessages[idx].messageId
+                        activePinIndex = (idx + 1) % pinnedMessages.count
+                        jumpAndHighlight(messageId: targetId)
+                    },
+                    onUnpin: { mid in
+                        Task { await unpinMessage(mid) }
+                    }
+                )
+
                 if messages.isEmpty {
                     Spacer()
                     emptyGreetingCard
                     Spacer()
                 } else {
+                    let messageLookup = Dictionary(uniqueKeysWithValues: messages.map { ($0.id, $0) })
                     ScrollViewReader { proxy in
                         ScrollView {
                             LazyVStack(spacing: 6) {
                                 ForEach(messages) { msg in
-                                    messageRow(msg).id(msg.id)
+                                    let isMine = msg.senderId == session.userId
+                                    let replyOriginal = msg.replyToMessageId.flatMap { messageLookup[$0] }
+                                    AppleVaporizeMessageWrapper(
+                                        messageId: msg.id,
+                                        isVaporizing: vaporizingMessageIds.contains(msg.id),
+                                        isMine: isMine
+                                    ) {
+                                        messageRow(msg, replyOriginal: replyOriginal)
+                                    }
+                                    .id(msg.id)
                                 }
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 10)
                         }
                         .onChange(of: messages.count) { _, _ in
-                            if let last = messages.last {
+                            if scrollToMessageId == nil, let last = messages.last {
                                 withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                            }
+                        }
+                        .onChange(of: scrollToMessageId) { _, targetId in
+                            if let targetId {
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    proxy.scrollTo(targetId, anchor: .center)
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    scrollToMessageId = nil
+                                }
                             }
                         }
                     }
@@ -93,7 +152,95 @@ public struct TelefamConversationView: View {
                     stickerDrawer
                 }
 
+                AppleComposerContextBar(
+                    replyTarget: replyTarget,
+                    editingMessage: editingMessage,
+                    peerName: conversation.visibleName,
+                    currentUserId: session.userId,
+                    onDismiss: {
+                        replyTarget = nil
+                        if editingMessage != nil {
+                            editingMessage = nil
+                            composerText = ""
+                        }
+                    }
+                )
+
                 bottomBar
+            }
+
+            if let actionToast {
+                VStack {
+                    Spacer()
+                    Text(actionToast)
+                        .font(.custom("Inter", size: 13).weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(TelefamColors.chatPurple.opacity(0.95))
+                        .clipShape(Capsule())
+                        .padding(.bottom, 86)
+                }
+                .transition(.opacity)
+                .allowsHitTesting(false)
+            }
+
+            if let selected = selectedMenuMessage {
+                AppleMessageActionOverlay(
+                    message: selected,
+                    isMine: selected.senderId == session.userId,
+                    currentUserId: session.userId,
+                    showExtendedEmojis: showExtendedEmojiSheet,
+                    showDeleteSubmenu: showDeleteSubmenu,
+                    onDismiss: dismissMessageMenu,
+                    onReact: { emoji in
+                        Task { await toggleReaction(message: selected, emoji: emoji) }
+                    },
+                    onReply: {
+                        editingMessage = nil
+                        replyTarget = selected
+                        dismissMessageMenu()
+                    },
+                    onCopy: {
+                        #if os(iOS)
+                        UIPasteboard.general.string = selected.plaintext
+                        #endif
+                        dismissMessageMenu()
+                        showToast("Copied")
+                    },
+                    onForward: {
+                        dismissMessageMenu()
+                        openForwardSheet(for: selected)
+                    },
+                    onTogglePin: {
+                        dismissMessageMenu()
+                        Task {
+                            if selected.isPinned {
+                                await unpinMessage(selected.id)
+                            } else {
+                                await requestPin(selected.id, replaceOldest: false)
+                            }
+                        }
+                    },
+                    onEdit: {
+                        replyTarget = nil
+                        editingMessage = selected
+                        composerText = selected.plaintext
+                        dismissMessageMenu()
+                    },
+                    onTranslate: {
+                        dismissMessageMenu()
+                        translateMessageToDeviceLocale(selected)
+                    },
+                    onDeleteForMe: {
+                        dismissMessageMenu()
+                        Task { await deleteMessage(selected.id, scope: "me") }
+                    },
+                    onDeleteForEveryone: {
+                        dismissMessageMenu()
+                        Task { await deleteMessage(selected.id, scope: "everyone") }
+                    }
+                )
             }
 
             if isScreenCaptured {
@@ -124,47 +271,43 @@ public struct TelefamConversationView: View {
         #endif
         .task(id: conversation.conversationId) {
             messages = await TelefamChatEngine.shared.readCachedMessages(userId: session.userId, conversationId: conversation.conversationId)
+            pinnedMessages = await TelefamChatEngine.shared.readCachedPinnedMessages(userId: session.userId, conversationId: conversation.conversationId)
             let (_, greeting, _) = await TelefamChatEngine.shared.loadStickers(session: session, tab: "STICKERS", query: "")
             greetingSticker = greeting
-            let res = await TelefamChatEngine.shared.fetchMessages(session: session, conversationId: conversation.conversationId, peerUserId: conversation.peerUserId)
-            if case .success(let tuple) = res {
-                messages = tuple.0
-                if let maxSeq = messages.map(\.seq).max(), maxSeq > 0 {
-                    await TelefamChatEngine.shared.markRead(session: session, conversationId: conversation.conversationId, upToSeq: maxSeq)
-                }
-            }
+            await refreshThreadAndPins()
             await TelefamChatEngine.shared.connectWebSocket(session: session) { frame in
                 Task { @MainActor in
-                    if frame.conversationId == conversation.conversationId {
-                        switch frame.type {
-                        case "MESSAGE_NEW", "MESSAGE_SYNC":
-                            let refreshed = await TelefamChatEngine.shared.fetchMessages(session: session, conversationId: conversation.conversationId, peerUserId: conversation.peerUserId)
-                            if case .success(let t) = refreshed { messages = t.0 }
-                        case "TYPING_UPDATED":
-                            if frame.actorUserId != session.userId {
-                                peerIsTyping = frame.isTyping ?? false
-                            }
-                        case "VIEW_ONCE_CONSUMED":
-                            if let mid = frame.consumedMessageId {
-                                messages = messages.map { m in
-                                    guard m.id == mid else { return m }
-                                    var c = m; c.viewOnceConsumed = true; return c
-                                }
-                            }
-                        case "CHAT_SETTINGS_UPDATED":
-                            if let ttl = frame.disappearingTtlSec { conversation.disappearingTtlSec = ttl }
-                        case "BLOCK_UPDATED":
-                            if let b = frame.isBlockedByViewer { conversation.isBlockedByViewer = b }
-                            if let hb = frame.hasBlockedViewer { conversation.hasBlockedViewer = hb }
-                        default: break
-                        }
-                    }
+                    await handleIncomingWsFrame(frame)
                 }
             }
         }
         .sheet(isPresented: $showSafetySheet) { safetyNumberSheet }
         .sheet(isPresented: $showBackupSheet) { backupSheet }
         .sheet(isPresented: $showSharedMedia) { sharedMediaSheet }
+        .sheet(item: $forwardSourceMessage) { source in
+            AppleForwardMessageSheet(
+                conversations: forwardChats,
+                contacts: forwardContacts,
+                onSelectConversation: { target in
+                    Task { await forwardMessage(source, targetConversationId: target.conversationId, targetPeerUserId: target.peerUserId) }
+                },
+                onSelectContact: { contact in
+                    Task { await forwardToContact(source, contactId: contact.id) }
+                }
+            )
+        }
+        .alert("Pin limit reached (3/3)", isPresented: Binding(
+            get: { pendingReplacePinMessageId != nil },
+            set: { if !$0 { pendingReplacePinMessageId = nil } }
+        )) {
+            Button("Replace oldest") {
+                if let targetId = pendingReplacePinMessageId {
+                    pendingReplacePinMessageId = nil
+                    Task { await requestPin(targetId, replaceOldest: true) }
+                }
+            }
+            Button("Cancel", role: .cancel) { pendingReplacePinMessageId = nil }
+        }
         .confirmationDialog("Disappearing messages", isPresented: $showDisappearingDialog) {
             Button("Off") { Task { await setDisappearing(0) } }
             Button("24 hours") { Task { await setDisappearing(86_400) } }
@@ -172,6 +315,301 @@ public struct TelefamConversationView: View {
             Button("30 days") { Task { await setDisappearing(2_592_000) } }
             Button("Cancel", role: .cancel) {}
         }
+        .modifier(AppleTranslationPresentationModifier(isPresented: $showTranslationSheet, text: translationSourceText))
+    }
+
+    private func refreshThreadAndPins() async {
+        let res = await TelefamChatEngine.shared.fetchMessages(
+            session: session,
+            conversationId: conversation.conversationId,
+            peerUserId: conversation.peerUserId
+        )
+        if case .success(let tuple) = res {
+            messages = tuple.0
+            pinnedMessages = await TelefamChatEngine.shared.readCachedPinnedMessages(
+                userId: session.userId,
+                conversationId: conversation.conversationId
+            )
+            if let maxSeq = messages.map(\.seq).max(), maxSeq > 0 {
+                await TelefamChatEngine.shared.markRead(session: session, conversationId: conversation.conversationId, upToSeq: maxSeq)
+            }
+        }
+    }
+
+    private func handleIncomingWsFrame(_ frame: AppleChatWsServerFrame) async {
+        guard frame.conversationId == conversation.conversationId else { return }
+        switch frame.type {
+        case "MESSAGE_NEW", "MESSAGE_SYNC", "MESSAGE_EDITED":
+            await refreshThreadAndPins()
+        case "MESSAGE_REACTION_UPDATED":
+            if let mid = frame.messageId, let reactions = frame.reactions {
+                messages = messages.map { m in
+                    guard m.id == mid else { return m }
+                    var c = m; c.reactions = reactions; return c
+                }
+                await TelefamChatEngine.shared.saveCachedMessages(messages, userId: session.userId, conversationId: conversation.conversationId)
+            }
+        case "MESSAGE_PINNED", "MESSAGE_UNPINNED":
+            if let summaries = frame.pinnedMessages {
+                let mapped = await TelefamChatEngine.shared.mapPinnedSummaries(
+                    summaries,
+                    userId: session.userId,
+                    peerUserId: conversation.peerUserId,
+                    conversationId: conversation.conversationId
+                )
+                await TelefamChatEngine.shared.saveCachedPinnedMessages(mapped, userId: session.userId, conversationId: conversation.conversationId)
+                pinnedMessages = mapped
+                let pinSet = Set(mapped.map(\.messageId))
+                messages = messages.map { m in
+                    var c = m; c.isPinned = pinSet.contains(m.id); return c
+                }
+                await TelefamChatEngine.shared.saveCachedMessages(messages, userId: session.userId, conversationId: conversation.conversationId)
+            }
+        case "MESSAGE_DELETED_FOR_ME":
+            if let mid = frame.messageId {
+                await TelefamChatEngine.shared.removeMessageLocally(userId: session.userId, conversationId: conversation.conversationId, messageId: mid)
+                messages.removeAll { $0.id == mid }
+                pinnedMessages.removeAll { $0.messageId == mid }
+            }
+        case "MESSAGE_UNSENT":
+            if let mid = frame.messageId {
+                await triggerVaporizeRemoval(messageId: mid)
+            }
+        case "TYPING_UPDATED":
+            if frame.actorUserId != session.userId {
+                peerIsTyping = frame.isTyping ?? false
+            }
+        case "VIEW_ONCE_CONSUMED":
+            if let mid = frame.consumedMessageId {
+                messages = messages.map { m in
+                    guard m.id == mid else { return m }
+                    var c = m; c.viewOnceConsumed = true; return c
+                }
+            }
+        case "CHAT_SETTINGS_UPDATED":
+            if let ttl = frame.disappearingTtlSec { conversation.disappearingTtlSec = ttl }
+        case "BLOCK_UPDATED":
+            if let b = frame.isBlockedByViewer { conversation.isBlockedByViewer = b }
+            if let hb = frame.hasBlockedViewer { conversation.hasBlockedViewer = hb }
+        default:
+            break
+        }
+    }
+
+    private func triggerVaporizeRemoval(messageId: String) async {
+        guard !vaporizingMessageIds.contains(messageId) else { return }
+        vaporizingMessageIds.insert(messageId)
+        try? await Task.sleep(nanoseconds: 720_000_000)
+        await TelefamChatEngine.shared.removeMessageLocally(
+            userId: session.userId,
+            conversationId: conversation.conversationId,
+            messageId: messageId
+        )
+        vaporizingMessageIds.remove(messageId)
+        messages.removeAll { $0.id == messageId }
+        pinnedMessages.removeAll { $0.messageId == messageId }
+        if replyTarget?.id == messageId { replyTarget = nil }
+        if editingMessage?.id == messageId { editingMessage = nil; composerText = "" }
+    }
+
+    private func dismissMessageMenu() {
+        selectedMenuMessage = nil
+        showExtendedEmojiSheet = false
+        showDeleteSubmenu = false
+    }
+
+    private func jumpAndHighlight(messageId: String) {
+        scrollToMessageId = messageId
+        highlightedMessageId = messageId
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+            if highlightedMessageId == messageId { highlightedMessageId = nil }
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation { actionToast = text }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if actionToast == text {
+                withAnimation { actionToast = nil }
+            }
+        }
+    }
+
+    private func toggleReaction(message: AppleChatMessage, emoji: String) async {
+        dismissMessageMenu()
+        let prev = message.reactions
+        var optimistic = prev.filter { $0.userId != session.userId }
+        let already = prev.contains { $0.userId == session.userId && $0.emoji == emoji }
+        if !already {
+            optimistic.append(AppleMessageReactionDto(emoji: emoji, userId: session.userId, updatedAtEpochMs: Int64(Date().timeIntervalSince1970 * 1000)))
+        }
+        messages = messages.map { m in
+            guard m.id == message.id else { return m }
+            var c = m; c.reactions = optimistic; return c
+        }
+        let res = await TelefamChatEngine.shared.reactToMessage(
+            session: session,
+            conversationId: conversation.conversationId,
+            messageId: message.id,
+            emoji: emoji
+        )
+        switch res {
+        case .success(let serverList):
+            messages = messages.map { m in
+                guard m.id == message.id else { return m }
+                var c = m; c.reactions = serverList; return c
+            }
+        case .noInternet:
+            rollbackReactions(messageId: message.id, previous: prev)
+            showToast("No internet, try again")
+        case .rateLimited:
+            rollbackReactions(messageId: message.id, previous: prev)
+            showToast("Error has occurred, try again later")
+        default:
+            rollbackReactions(messageId: message.id, previous: prev)
+            showToast("Error has occurred, try again")
+        }
+    }
+
+    private func rollbackReactions(messageId: String, previous: [AppleMessageReactionDto]) {
+        messages = messages.map { m in
+            guard m.id == messageId else { return m }
+            var c = m; c.reactions = previous; return c
+        }
+    }
+
+    private func requestPin(_ messageId: String, replaceOldest: Bool) async {
+        let outcome = await TelefamChatEngine.shared.pinMessage(
+            session: session,
+            conversationId: conversation.conversationId,
+            peerUserId: conversation.peerUserId,
+            messageId: messageId,
+            replaceOldest: replaceOldest
+        )
+        switch outcome {
+        case .success(let pins):
+            pinnedMessages = pins
+            activePinIndex = 0
+            let pinSet = Set(pins.map(\.messageId))
+            messages = messages.map { m in
+                var c = m; c.isPinned = pinSet.contains(m.id); return c
+            }
+        case .maxPinsReached:
+            pendingReplacePinMessageId = messageId
+        case .noInternet:
+            showToast("No internet, try again")
+        case .rateLimited:
+            showToast("Error has occurred, try again later")
+        case .maskedError:
+            showToast("Error has occurred, try again")
+        }
+    }
+
+    private func unpinMessage(_ messageId: String) async {
+        let res = await TelefamChatEngine.shared.unpinMessage(
+            session: session,
+            conversationId: conversation.conversationId,
+            peerUserId: conversation.peerUserId,
+            messageId: messageId
+        )
+        if case .success(let pins) = res {
+            pinnedMessages = pins
+            activePinIndex = 0
+            let pinSet = Set(pins.map(\.messageId))
+            messages = messages.map { m in
+                var c = m; c.isPinned = pinSet.contains(m.id); return c
+            }
+        } else if case .noInternet = res {
+            showToast("No internet, try again")
+        }
+    }
+
+    private func deleteMessage(_ messageId: String, scope: String) async {
+        let res = await TelefamChatEngine.shared.deleteMessage(
+            session: session,
+            conversationId: conversation.conversationId,
+            messageId: messageId,
+            scope: scope
+        )
+        switch res {
+        case .success:
+            if scope == "everyone" {
+                await triggerVaporizeRemoval(messageId: messageId)
+            } else {
+                messages.removeAll { $0.id == messageId }
+                pinnedMessages.removeAll { $0.messageId == messageId }
+            }
+        case .noInternet:
+            showToast("No internet, try again")
+        case .rateLimited:
+            showToast("Error has occurred, try again later")
+        default:
+            showToast("Error has occurred, try again")
+        }
+    }
+
+    private func openForwardSheet(for source: AppleChatMessage) {
+        guard !source.viewOnce else { return }
+        forwardSourceMessage = source
+        Task {
+            forwardChats = await TelefamChatEngine.shared.readCachedConversations(userId: session.userId)
+            if case .success(let remoteChats) = await TelefamChatEngine.shared.fetchChats(session: session) {
+                forwardChats = remoteChats
+            }
+            if case .success(let page) = await TelefamAppleSecurity.shared.fetchContacts(accessToken: session.accessToken) {
+                forwardContacts = page.items
+            }
+        }
+    }
+
+    private func forwardMessage(_ source: AppleChatMessage, targetConversationId: String, targetPeerUserId: String) async {
+        let sent = await TelefamChatEngine.shared.forwardMessage(
+            session: session,
+            targetConversationId: targetConversationId,
+            targetPeerUserId: targetPeerUserId,
+            source: source,
+            forwardedFromName: session.displayName
+        )
+        if sent != nil {
+            if targetConversationId == conversation.conversationId {
+                messages = await TelefamChatEngine.shared.readCachedMessages(userId: session.userId, conversationId: conversation.conversationId)
+            }
+            showToast("Forwarded")
+        }
+    }
+
+    private func forwardToContact(_ source: AppleChatMessage, contactId: String) async {
+        let res = await TelefamChatEngine.shared.openDirectChat(session: session, targetUserId: contactId)
+        if case .success(let conv) = res {
+            await forwardMessage(source, targetConversationId: conv.conversationId, targetPeerUserId: conv.peerUserId)
+        } else {
+            showToast("Error has occurred, try again")
+        }
+    }
+
+    private func translateMessageToDeviceLocale(_ msg: AppleChatMessage) {
+        let text = msg.plaintext.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        #if os(iOS)
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        let detected = recognizer.dominantLanguage?.rawValue
+        let deviceLang = Locale.current.language.languageCode?.identifier ?? "en"
+        if let detected, detected == deviceLang {
+            showToast("Already in device language")
+            return
+        }
+        #if canImport(Translation)
+        if #available(iOS 17.4, *) {
+            translationSourceText = text
+            showTranslationSheet = true
+            return
+        }
+        #endif
+        showToast("Translation unavailable offline")
+        #else
+        showToast("Translation unavailable")
+        #endif
     }
 
     private var floatingTopBar: some View {
@@ -325,49 +763,173 @@ public struct TelefamConversationView: View {
         .padding(.horizontal, 36)
     }
 
-    private func messageRow(_ msg: AppleChatMessage) -> some View {
+    private func messageRow(_ msg: AppleChatMessage, replyOriginal: AppleChatMessage?) -> some View {
         let mine = msg.senderId == session.userId
+        let isHighlighted = highlightedMessageId == msg.id
+        let isMediaSticker = ["STICKER", "GIF", "CLIP"].contains(msg.envelopeType)
+
         return HStack {
             if mine { Spacer(minLength: 48) }
-            if ["STICKER", "GIF", "CLIP"].contains(msg.envelopeType) {
-                VStack(alignment: mine ? .trailing : .leading, spacing: 2) {
-                    if let urlStr = msg.mediaUrl, let url = URL(string: urlStr) {
-                        AsyncImage(url: url) { phase in
-                            if let img = phase.image { img.resizable().scaledToFit() }
-                            else { ProgressView().tint(TelefamColors.chatPurple) }
+            VStack(alignment: mine ? .trailing : .leading, spacing: 3) {
+                if isMediaSticker {
+                    VStack(alignment: mine ? .trailing : .leading, spacing: 3) {
+                        if let fwd = msg.forwardedFromName {
+                            forwardedHeader(fwd, color: TelefamColors.chatPurple)
                         }
-                        .frame(width: 140, height: 140)
-                    }
-                    Text(formatTime(msg.createdAtEpochMs))
-                        .font(.custom("Inter", size: 10))
-                        .foregroundStyle(TelefamColors.muted(scheme))
-                }
-            } else {
-                VStack(alignment: .trailing, spacing: 4) {
-                    if msg.envelopeType == "VOICE" {
-                        voiceBubbleContent(msg, mine: mine)
-                    } else {
-                        Text(msg.plaintext)
-                            .font(.custom("Inter", size: 15))
-                            .foregroundStyle(mine ? .white : TelefamColors.textPrimary(scheme))
-                    }
-                    HStack(spacing: 4) {
-                        Text(formatTime(msg.createdAtEpochMs))
-                            .font(.custom("Inter", size: 10))
-                            .foregroundStyle(mine ? Color.white.opacity(0.78) : TelefamColors.muted(scheme))
-                        if mine {
-                            Image(systemName: msg.syncState == "QUEUED" ? "clock" : (msg.syncState == "READ" ? "checkmark.circle.fill" : "checkmark"))
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(Color.white.opacity(0.85))
+                        if let urlStr = msg.mediaUrl, let url = URL(string: urlStr) {
+                            AsyncImage(url: url) { phase in
+                                if let img = phase.image { img.resizable().scaledToFit() }
+                                else { ProgressView().tint(TelefamColors.chatPurple) }
+                            }
+                            .frame(width: 140, height: 140)
+                        }
+                        HStack(spacing: 4) {
+                            if msg.isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(TelefamColors.chatPurple)
+                            }
+                            Text(formatTime(msg.createdAtEpochMs))
+                                .font(.custom("Inter", size: 10))
+                                .foregroundStyle(TelefamColors.muted(scheme))
                         }
                     }
+                    .padding(4)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(isHighlighted ? TelefamColors.chatPurple : .clear, lineWidth: 1.5)
+                    )
+                    .contentShape(Rectangle())
+                    .onLongPressGesture { selectedMenuMessage = msg }
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let fwd = msg.forwardedFromName {
+                            forwardedHeader(fwd, color: mine ? Color.white.opacity(0.85) : TelefamColors.chatPurple)
+                        }
+                        if msg.replyToMessageId != nil {
+                            let replyAuthor: String = {
+                                guard let orig = replyOriginal else { return conversation.visibleName }
+                                return orig.senderId == session.userId ? "You" : conversation.visibleName
+                            }()
+                            let replySnippet: String = {
+                                guard let orig = replyOriginal else { return String((msg.replyToMessageId ?? "").prefix(8)) }
+                                if orig.envelopeType == "VOICE" { return "Voice message" }
+                                if orig.envelopeType != "TEXT" { return orig.stickerTitle ?? orig.envelopeType }
+                                return orig.plaintext
+                            }()
+                            HStack(spacing: 6) {
+                                RoundedRectangle(cornerRadius: 2)
+                                    .fill(mine ? Color.white : TelefamColors.chatPurple)
+                                    .frame(width: 2.5, height: 22)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(replyAuthor)
+                                        .font(.custom("Inter", size: 11).weight(.bold))
+                                        .foregroundStyle(mine ? .white : TelefamColors.chatPurple)
+                                        .lineLimit(1)
+                                    Text(replySnippet)
+                                        .font(.custom("Inter", size: 11))
+                                        .foregroundStyle(mine ? Color.white.opacity(0.85) : TelefamColors.muted(scheme))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(mine ? Color.white.opacity(0.16) : TelefamColors.chatPurple.opacity(0.10))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .onTapGesture {
+                                if let orig = replyOriginal { jumpAndHighlight(messageId: orig.id) }
+                            }
+                        }
+
+                        if msg.envelopeType == "VOICE" {
+                            voiceBubbleContent(msg, mine: mine)
+                        } else {
+                            Text(msg.plaintext)
+                                .font(.custom("Inter", size: 15))
+                                .foregroundStyle(mine ? .white : TelefamColors.textPrimary(scheme))
+                        }
+
+                        HStack(spacing: 4) {
+                            Spacer(minLength: 0)
+                            if msg.isPinned {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(mine ? Color.white.opacity(0.78) : TelefamColors.muted(scheme))
+                            }
+                            if msg.editedAtEpochMs != nil {
+                                Text("edited")
+                                    .font(.custom("Inter", size: 10))
+                                    .foregroundStyle(mine ? Color.white.opacity(0.78) : TelefamColors.muted(scheme))
+                            }
+                            Text(formatTime(msg.createdAtEpochMs))
+                                .font(.custom("Inter", size: 10))
+                                .foregroundStyle(mine ? Color.white.opacity(0.78) : TelefamColors.muted(scheme))
+                            if mine {
+                                Image(systemName: msg.syncState == "QUEUED" ? "clock" : (msg.syncState == "READ" ? "checkmark.circle.fill" : "checkmark"))
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(Color.white.opacity(0.85))
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(mine ? TelefamColors.chatPurple : TelefamColors.chatBubbleReceived(scheme))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(isHighlighted ? (mine ? .white : TelefamColors.chatPurple) : .clear, lineWidth: 1.8)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .contentShape(Rectangle())
+                    .onLongPressGesture { selectedMenuMessage = msg }
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(mine ? TelefamColors.chatPurple : TelefamColors.chatBubbleReceived(scheme))
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+
+                if !msg.reactions.isEmpty {
+                    let grouped = Dictionary(grouping: msg.reactions, by: \.emoji)
+                    let orderedKeys = Array(Set(msg.reactions.map(\.emoji)))
+                    AppleReactionFlowLayout(spacing: 4) {
+                        ForEach(orderedKeys, id: \.self) { emoji in
+                            let list = grouped[emoji] ?? []
+                            let iReacted = list.contains { $0.userId == session.userId }
+                            Button {
+                                Task { await toggleReaction(message: msg, emoji: emoji) }
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text(emoji).font(.system(size: 13))
+                                    if list.count > 1 {
+                                        Text("\(list.count)")
+                                            .font(.custom("Inter", size: 11).weight(.semibold))
+                                            .foregroundStyle(iReacted ? TelefamColors.chatPurple : TelefamColors.textPrimary(scheme))
+                                    }
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(iReacted ? TelefamColors.chatPurple.opacity(0.22) : TelefamColors.surface(scheme).opacity(0.92))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .stroke(iReacted ? TelefamColors.chatPurple : TelefamColors.border(scheme), lineWidth: 0.8)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: 260, alignment: mine ? .trailing : .leading)
+                }
             }
             if !mine { Spacer(minLength: 48) }
+        }
+    }
+
+    private func forwardedHeader(_ name: String, color: Color) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: "arrowshape.turn.up.forward")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(color)
+            Text("Forwarded from \(name)")
+                .font(.custom("Inter", size: 10.5).weight(.medium))
+                .foregroundStyle(color)
+                .lineLimit(1)
         }
     }
 
@@ -464,17 +1026,19 @@ public struct TelefamConversationView: View {
         } else {
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    Button {
-                        showStickerDrawer.toggle()
-                        if showStickerDrawer { Task { await loadCurrentStickers() } }
-                    } label: {
-                        Text("GIF")
-                            .font(.custom("Inter", size: 10).weight(.bold))
-                            .foregroundStyle(showStickerDrawer ? .white : TelefamColors.muted(scheme))
-                            .frame(width: 32, height: 24)
-                            .background(showStickerDrawer ? TelefamColors.chatPurple : .clear)
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(showStickerDrawer ? TelefamColors.chatPurple : TelefamColors.muted(scheme), lineWidth: 1.5))
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    if editingMessage == nil {
+                        Button {
+                            showStickerDrawer.toggle()
+                            if showStickerDrawer { Task { await loadCurrentStickers() } }
+                        } label: {
+                            Text("GIF")
+                                .font(.custom("Inter", size: 10).weight(.bold))
+                                .foregroundStyle(showStickerDrawer ? .white : TelefamColors.muted(scheme))
+                                .frame(width: 32, height: 24)
+                                .background(showStickerDrawer ? TelefamColors.chatPurple : .clear)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(showStickerDrawer ? TelefamColors.chatPurple : TelefamColors.muted(scheme), lineWidth: 1.5))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
                     }
 
                     TextField("Message", text: $composerText)
@@ -483,7 +1047,7 @@ public struct TelefamConversationView: View {
                             Task { await TelefamChatEngine.shared.sendTyping(conversationId: conversation.conversationId, isTyping: !val.isEmpty) }
                         }
 
-                    if composerText.isEmpty {
+                    if composerText.isEmpty && editingMessage == nil {
                         Button { onOpenComingSoon("Gift") } label: {
                             Image(systemName: "gift").foregroundStyle(TelefamColors.muted(scheme))
                         }
@@ -497,9 +1061,9 @@ public struct TelefamConversationView: View {
                 .background(TelefamColors.surface(scheme).opacity(0.95))
                 .clipShape(Capsule())
 
-                if !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || editingMessage != nil {
                     Button { Task { await sendText() } } label: {
-                        Image(systemName: "paperplane.fill")
+                        Image(systemName: editingMessage != nil ? "checkmark" : "paperplane.fill")
                             .foregroundStyle(.white)
                             .frame(width: 44, height: 44)
                             .background(TelefamColors.chatPurple)
@@ -657,13 +1221,39 @@ public struct TelefamConversationView: View {
     private func sendText() async {
         let trimmed = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        if let editing = editingMessage {
+            composerText = ""
+            editingMessage = nil
+            let res = await TelefamChatEngine.shared.editMessage(
+                session: session,
+                conversationId: conversation.conversationId,
+                peerUserId: conversation.peerUserId,
+                messageId: editing.id,
+                newPlaintext: trimmed
+            )
+            switch res {
+            case .success(let updated):
+                messages = messages.map { $0.id == updated.id ? updated : $0 }
+            case .noInternet:
+                showToast("No internet, try again")
+            case .rateLimited:
+                showToast("Error has occurred, try again later")
+            default:
+                showToast("Error has occurred, try again")
+            }
+            return
+        }
+
+        let repId = replyTarget?.id
+        replyTarget = nil
         composerText = ""
         let sent = await TelefamChatEngine.shared.enqueueAndSendMessage(
             session: session,
             conversationId: conversation.conversationId,
             peerUserId: conversation.peerUserId,
             envelopeType: "TEXT",
-            plaintext: trimmed
+            plaintext: trimmed,
+            replyToMessageId: repId
         )
         messages = await TelefamChatEngine.shared.readCachedMessages(userId: session.userId, conversationId: conversation.conversationId)
         if messages.isEmpty { messages = [sent] }
@@ -671,6 +1261,8 @@ public struct TelefamConversationView: View {
 
     private func sendSticker(_ item: AppleStickerItem) async {
         showStickerDrawer = false
+        let repId = replyTarget?.id
+        replyTarget = nil
         let type = stickerTab == "GIFS" ? "GIF" : (stickerTab == "CLIPS" ? "CLIP" : "STICKER")
         _ = await TelefamChatEngine.shared.enqueueAndSendMessage(
             session: session,
@@ -678,7 +1270,8 @@ public struct TelefamConversationView: View {
             peerUserId: conversation.peerUserId,
             envelopeType: type,
             plaintext: item.title,
-            sticker: item
+            sticker: item,
+            replyToMessageId: repId
         )
         messages = await TelefamChatEngine.shared.readCachedMessages(userId: session.userId, conversationId: conversation.conversationId)
     }
@@ -687,6 +1280,8 @@ public struct TelefamConversationView: View {
         guard let url = draftAudioUrl else { return }
         let dur = draftDurationMs
         let vo = draftViewOnce
+        let repId = replyTarget?.id
+        replyTarget = nil
         draftAudioUrl = nil
         _ = await TelefamChatEngine.shared.enqueueAndSendMessage(
             session: session,
@@ -697,7 +1292,8 @@ public struct TelefamConversationView: View {
             localAudioUrl: url,
             durationMs: dur,
             waveform: Array(repeating: 45, count: 20),
-            viewOnce: vo
+            viewOnce: vo,
+            replyToMessageId: repId
         )
         try? FileManager.default.removeItem(at: url)
         messages = await TelefamChatEngine.shared.readCachedMessages(userId: session.userId, conversationId: conversation.conversationId)
@@ -797,6 +1393,23 @@ public struct TelefamConversationView: View {
     private func formatDuration(_ ms: Int) -> String {
         let s = max(0, ms / 1000)
         return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+private struct AppleTranslationPresentationModifier: ViewModifier {
+    @Binding var isPresented: Bool
+    let text: String
+
+    func body(content: Content) -> some View {
+        #if os(iOS) && canImport(Translation)
+        if #available(iOS 17.4, *) {
+            content.translationPresentation(isPresented: $isPresented, text: text)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }
 

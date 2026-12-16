@@ -268,6 +268,26 @@ class SecurityPrimitives(private val pepper: String) {
         return sanitizeProfileText(raw.orEmpty(), 500, allowEmpty = true).orEmpty()
     }
 
+    fun sanitizeEmojiReaction(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val cleaned = raw.trim()
+            .filter { ch ->
+                val code = ch.code
+                code >= 0x20 && code != 0x7F && !ch.isWhitespace() && ch != '<' && ch != '>'
+            }
+        if (cleaned.isEmpty() || cleaned.length > 32) return null
+        val hasEmojiSignal = cleaned.codePoints().anyMatch { cp ->
+            cp >= 0x2600 || cp == 0x2764 || cp == 0xFE0F || cp == 0x200D
+        }
+        if (!hasEmojiSignal) return null
+        return cleaned
+    }
+
+    fun sanitizeForwardLabel(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        return sanitizeProfileText(raw, 60, allowEmpty = true)?.replace('\n', ' ')?.trim()?.ifBlank { null }
+    }
+
     private fun pruneExpiredNonces(nowEpochSec: Long) {
         if (seenNonces.size > 10_000) {
             seenNonces.entries.removeIf { it.value < nowEpochSec }

@@ -60,6 +60,8 @@ class SecurityBridge : public QObject {
     Q_PROPERTY(int totalUnreadCount READ totalUnreadCount NOTIFY chatsChanged)
     Q_PROPERTY(QVariantMap activeConversation READ activeConversation NOTIFY activeConversationChanged)
     Q_PROPERTY(QVariantList chatMessages READ chatMessages NOTIFY chatMessagesChanged)
+    Q_PROPERTY(QVariantList pinnedMessages READ pinnedMessages NOTIFY pinnedMessagesChanged)
+    Q_PROPERTY(QStringList vaporizingMessageIds READ vaporizingMessageIds NOTIFY chatMessagesChanged)
     Q_PROPERTY(bool messagesLoading READ messagesLoading NOTIFY chatMessagesChanged)
     Q_PROPERTY(QVariantList stickersList READ stickersList NOTIFY stickersChanged)
     Q_PROPERTY(bool stickersLoading READ stickersLoading NOTIFY stickersChanged)
@@ -119,6 +121,8 @@ public:
     int totalUnreadCount() const { return totalUnreadCount_; }
     QVariantMap activeConversation() const { return activeConversation_; }
     QVariantList chatMessages() const { return chatMessages_; }
+    QVariantList pinnedMessages() const { return pinnedMessages_; }
+    QStringList vaporizingMessageIds() const { return vaporizingMessageIds_; }
     bool messagesLoading() const { return messagesLoading_; }
     QVariantList stickersList() const { return stickersList_; }
     bool stickersLoading() const { return stickersLoading_; }
@@ -212,9 +216,24 @@ public:
         const QString& stickerTitle = QString(),
         const QString& mediaUrl = QString(),
         const QString& mediaMime = QString(),
-        bool viewOnce = false
+        bool viewOnce = false,
+        const QString& replyToMessageId = QString(),
+        const QString& forwardedFromName = QString()
     );
     Q_INVOKABLE void flushChatOutbox();
+    Q_INVOKABLE void reactToMessage(const QString& conversationId, const QString& messageId, const QString& emoji);
+    Q_INVOKABLE void editChatMessage(const QString& conversationId, const QString& messageId, const QString& newPlaintext);
+    Q_INVOKABLE void pinChatMessage(const QString& conversationId, const QString& messageId, bool replaceOldest = false);
+    Q_INVOKABLE void unpinChatMessage(const QString& conversationId, const QString& messageId);
+    Q_INVOKABLE void deleteChatMessage(const QString& conversationId, const QString& messageId, const QString& scope);
+    Q_INVOKABLE void forwardChatMessage(
+        const QString& targetConversationId,
+        const QString& targetPeerUserId,
+        const QVariantMap& sourceMessage
+    );
+    Q_INVOKABLE void forwardChatMessageToUser(const QString& targetUserId, const QVariantMap& sourceMessage);
+    Q_INVOKABLE QString systemLanguageCode() const;
+    Q_INVOKABLE QString checkOnDeviceTranslationStatus(const QString& text) const;
     Q_INVOKABLE void consumeViewOnceMessage(const QString& conversationId, const QString& messageId);
     Q_INVOKABLE void toggleMuteActiveChat();
     Q_INVOKABLE void setDisappearingTtl(qint64 ttlSec);
@@ -241,6 +260,8 @@ signals:
     void chatsChanged();
     void activeConversationChanged();
     void chatMessagesChanged();
+    void pinnedMessagesChanged();
+    void pinLimitReached(const QString& messageId);
     void stickersChanged();
     void securityUiChanged();
 
@@ -276,6 +297,9 @@ private:
     QString decryptPayloadEnvelope(const QString& ciphertextB64) const;
     void dispatchChatsRequest(const QString& query);
     void sendOutboxJob(const QVariantMap& job);
+    void applyPinnedSummaries(const QJsonArray& arr, const QString& conversationId);
+    void removeMessageLocally(const QString& conversationId, const QString& messageId);
+    void triggerVaporizeRemoval(const QString& conversationId, const QString& messageId);
     void applyOptimisticFollow(const QString& targetUserId, bool iFollow, bool followsMe);
     void dispatchContactsRequest(
         bool isDefaultUnfiltered,
@@ -352,6 +376,8 @@ private:
     int totalUnreadCount_ = 0;
     QVariantMap activeConversation_;
     QVariantList chatMessages_;
+    QVariantList pinnedMessages_;
+    QStringList vaporizingMessageIds_;
     bool messagesLoading_ = false;
     QVariantList stickersList_;
     bool stickersLoading_ = false;
